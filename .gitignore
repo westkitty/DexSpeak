@@ -1,0 +1,63 @@
+# Xcode
+*.xcuserstate
+xcuserdata/
+*.xcworkspace
+!*.xcodeproj
+
+# Build
+build/
+DerivedData/
+*.app
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+.env
+*.egg-info/
+dist/
+*.egg
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Logs
+*.log
+logs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Models (large files, download separately)
+Models/XTTS-v2/
+
+# Cache
+Cache/
+*.cache
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Packaging artifacts
+packaging/dist/
+*.dmg
