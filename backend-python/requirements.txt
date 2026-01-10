@@ -12,6 +12,12 @@ pydantic-settings==2.1.0
 
 # TTS and Voice Cloning
 TTS==0.22.0
+sopro @ git+https://github.com/samuel-vitorino/sopro@482c207a48fbbb4287036ea1166be295ec6edd34
+transformers>=4.46.0
+huggingface_hub>=0.23
+safetensors>=0.4.3
+sentencepiece>=0.1.99
+tqdm>=4.66
 
 # PyTorch (Apple Silicon with MPS support)
 --extra-index-url https://download.pytorch.org/whl/cpu

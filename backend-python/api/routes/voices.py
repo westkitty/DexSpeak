@@ -10,7 +10,7 @@ import uuid
 import shutil
 from pathlib import Path
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, BackgroundTasks
 from fastapi.responses import FileResponse
@@ -28,14 +28,17 @@ class VoiceProfile(BaseModel):
     id: str
     name: str
     type: str  # "system", "custom", "cloud"
-    provider: str  # "system", "xtts", "elevenlabs"
+    provider: str  # "system", "xtts", "sopro"
     created_at: str
     sample_duration_seconds: Optional[float] = None
     quality_score: Optional[float] = None
-    sample_path: Optional[str] = None
+    sample_path: Optional[str] = None  # Legacy support for single sample
+    reference_clips: List[str] = Field(default_factory=list) # Multi-clip support
+    preferred_clip_id: Optional[str] = None
     embedding_path: Optional[str] = None
     description: Optional[str] = None
     consent_confirmed: bool = False
+    provider_params: Dict[str, Any] = Field(default_factory=dict) # Sopro/XTTS specific tweaks
 
 
 class VoiceListResponse(BaseModel):
@@ -47,8 +50,10 @@ class VoiceListResponse(BaseModel):
 class CreateVoiceRequest(BaseModel):
     """Request to create a custom voice."""
     name: str = Field(..., min_length=1, max_length=100)
+    provider: str = Field("sopro") # Default to Sopro as requested
     description: Optional[str] = None
     consent_confirmed: bool = Field(..., description="User must confirm they have rights to the voice sample")
+    params: Dict[str, Any] = Field(default_factory=dict)
 
 
 class VoiceQualityReport(BaseModel):
@@ -191,7 +196,7 @@ async def list_voices():
             name="Samantha",
             type="system",
             provider="system",
-            created_at=datetime.now().isoformat(),
+            created_at=datetime.utcnow().isoformat() + "Z",
             description="Default macOS voice",
             consent_confirmed=True,
         ),
@@ -200,7 +205,7 @@ async def list_voices():
             name="Alex",
             type="system", 
             provider="system",
-            created_at=datetime.now().isoformat(),
+            created_at=datetime.utcnow().isoformat() + "Z",
             description="Enhanced macOS voice",
             consent_confirmed=True,
         ),
@@ -221,7 +226,7 @@ async def get_voice(voice_id: str):
             name=name,
             type="system",
             provider="system",
-            created_at=datetime.now().isoformat(),
+            created_at=datetime.utcnow().isoformat() + "Z",
             consent_confirmed=True,
         )
     
@@ -237,6 +242,8 @@ async def create_custom_voice(
     background_tasks: BackgroundTasks,
     name: str = Form(...),
     description: Optional[str] = Form(None),
+    provider: str = Form("sopro"),
+    params_json: Optional[str] = Form(None),
     consent_confirmed: bool = Form(...),
     audio_file: UploadFile = File(...),
 ):
@@ -292,18 +299,28 @@ async def create_custom_voice(
             detail="Audio sample is too short. Minimum 3 seconds required, 6+ recommended."
         )
     
+    # Parse params
+    extra_params = {}
+    if params_json:
+        try:
+            extra_params = json.loads(params_json)
+        except Exception:
+            pass
+
     # Create voice profile
     voice = VoiceProfile(
         id=voice_id,
         name=name,
         type="custom",
-        provider="xtts",
-        created_at=datetime.now().isoformat(),
+        provider=provider,
+        created_at=datetime.utcnow().isoformat() + "Z",
         sample_duration_seconds=quality_report.duration_seconds,
         quality_score=quality_report.quality_score,
         sample_path=str(sample_path),
+        reference_clips=[str(sample_path)],
         description=description,
         consent_confirmed=consent_confirmed,
+        provider_params=extra_params,
     )
     
     # Save to index

@@ -8,7 +8,9 @@ struct SettingsView: View {
     @State private var settings = AppSettings()
     @State private var isDownloadingModel = false
     @State private var modelDownloadProgress: Double = 0
+    @State private var modelDownloadError: String?
     @State private var showingModelInfo = false
+    @State private var isFFmpegAvailable = true
     
     var body: some View {
         ScrollView {
@@ -37,6 +39,11 @@ struct SettingsView: View {
                 settingsSection("Storage") {
                     storageSettings
                 }
+
+                // Dependencies
+                settingsSection("Dependencies") {
+                    dependencySettings
+                }
                 
                 // About
                 settingsSection("About") {
@@ -46,6 +53,10 @@ struct SettingsView: View {
             .padding(StarsilkTheme.spacingLG)
         }
         .background(StarsilkTheme.background)
+        .onAppear {
+            backendService.refreshModelStatus()
+            isFFmpegAvailable = checkFFmpegAvailable()
+        }
     }
     
     // MARK: - Section Builder
@@ -130,13 +141,20 @@ struct SettingsView: View {
                 
                 Spacer()
                 
-                if backendService.serverStatus?.models.xtts_loaded == true {
+                if backendService.modelStatus?.loaded == true {
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.circle.fill")
                         Text("Ready")
                     }
                     .font(StarsilkTheme.fontCaption)
                     .foregroundColor(StarsilkTheme.success)
+                } else if backendService.modelStatus?.downloaded == true {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle")
+                        Text("Downloaded")
+                    }
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(StarsilkTheme.textSecondary)
                 } else {
                     HStack(spacing: 4) {
                         Image(systemName: "xmark.circle")
@@ -165,10 +183,16 @@ struct SettingsView: View {
                     }
                 }
             }
+
+            if let error = modelDownloadError {
+                Text(error)
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(StarsilkTheme.error)
+            }
             
             // Actions
             HStack {
-                if backendService.serverStatus?.models.xtts_loaded != true {
+                if backendService.modelStatus?.downloaded != true {
                     Button {
                         downloadModel()
                     } label: {
@@ -402,6 +426,50 @@ struct SettingsView: View {
             }
         }
     }
+
+    // MARK: - Dependency Settings
+
+    private var dependencySettings: some View {
+        VStack(alignment: .leading, spacing: StarsilkTheme.spacingMD) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ffmpeg")
+                        .font(StarsilkTheme.fontBody)
+                        .foregroundColor(StarsilkTheme.textPrimary)
+                    Text("Required for format conversion and exports")
+                        .font(StarsilkTheme.fontCaption)
+                        .foregroundColor(StarsilkTheme.textSecondary)
+                }
+                Spacer()
+                Text(isFFmpegAvailable ? "Installed" : "Missing")
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(isFFmpegAvailable ? StarsilkTheme.success : StarsilkTheme.warning)
+            }
+
+            if !isFFmpegAvailable {
+                Divider()
+                    .background(StarsilkTheme.border)
+
+                Text("Install via Homebrew: `brew install ffmpeg`")
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(StarsilkTheme.warning)
+            }
+        }
+    }
+
+    private func checkFFmpegAvailable() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
+        process.arguments = ["ffmpeg"]
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
     
     @ViewBuilder
     private func storageRow(_ label: String, _ path: String) -> some View {
@@ -494,17 +562,45 @@ struct SettingsView: View {
     // MARK: - Actions
     
     private func downloadModel() {
-        isDownloadingModel = true
-        
-        // Simulate download progress
-        Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
-            modelDownloadProgress += 0.01
-            if modelDownloadProgress >= 1.0 {
-                timer.invalidate()
-                isDownloadingModel = false
-                modelDownloadProgress = 0
+        Task {
+            do {
+                await MainActor.run {
+                    modelDownloadError = nil
+                    modelDownloadProgress = 0
+                    isDownloadingModel = true
+                }
+                try await backendService.downloadXTTSModel()
+                
+                // Poll for status
+                while isDownloadingModel {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    let status = try await backendService.getModelStatus()
+                    await MainActor.run {
+                        backendService.modelStatus = status
+                        if status.downloaded {
+                            isDownloadingModel = false
+                            modelDownloadProgress = 1.0
+                        } else {
+                            // In real app we might get actual progress from backend
+                            modelDownloadProgress = 0.5 
+                        }
+                    }
+                }
+            } catch {
+                print("Download failed: \(error)")
+                await MainActor.run {
+                    isDownloadingModel = false
+                    modelDownloadError = "Model download failed: \(error.localizedDescription)"
+                }
             }
         }
+    }
+    
+    private func clearCache() {
+        // Implementation for clearing cache directory
+        let cachePath = "~/Library/Application Support/DexSpeak/Cache".replacingOccurrences(of: "~", with: NSHomeDirectory())
+        try? FileManager.default.removeItem(atPath: cachePath)
+        try? FileManager.default.createDirectory(atPath: cachePath, withIntermediateDirectories: true)
     }
 }
 

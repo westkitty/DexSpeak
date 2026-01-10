@@ -59,7 +59,7 @@ struct QueueView: View {
             .buttonStyle(StarsilkGhostButtonStyle())
             
             Button {
-                // Clear completed
+                clearCompleted()
             } label: {
                 Label("Clear Completed", systemImage: "trash")
             }
@@ -134,10 +134,16 @@ struct QueueView: View {
             let status = try await backendService.getQueueStatus()
             await MainActor.run {
                 appState.queueJobs = status.jobs
+                
+                // TODO: Update project block statuses once blocks are tracked without flattening copies.
             }
         } catch {
             print("Failed to refresh queue: \(error)")
         }
+    }
+    
+    private func clearCompleted() {
+        appState.queueJobs.removeAll { $0.status == .completed || $0.status == .failed || $0.status == .cancelled }
     }
     
     private func cancelJob(_ jobId: String) {

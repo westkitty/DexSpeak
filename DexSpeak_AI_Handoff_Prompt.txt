@@ -1,0 +1,54 @@
+# AI Handoff Prompt: DexSpeak Rebuild
+
+**Role:** Expert macOS Developer & Systems Architect
+**Task:** Rebuild the DexSpeak functionality by fixing the backend orchestration while preserving the existing SwiftUI frontend.
+
+## Project Overview
+DexSpeak is a local Text-to-Speech app for macOS.
+- **Current State:** The UI is beautiful and complete. The backend is functional but the "glue" (how the Mac app launches the Python server) is broken.
+- **Goal:** Make "Render" work reliably on a fresh install.
+
+## The Assets
+The repository is located at: `/Users/andrew/Desktop/Anti_grav/DexSpeak`
+
+### 1. The Crown Jewel (UI)
+The SwiftUI code in `app-macos-swiftui/DexSpeak` is high-quality.
+**DO NOT REWRITE THE UI.** Reuse the following components:
+- `Theme/StarsilkTheme.swift`: The design system.
+- `Views/Studio/StudioView.swift`: The main editor logic.
+- `Views/MainWindow.swift`: The layout shell.
+- `Models/Models.swift`: The data structures.
+
+### 2. The Engine (Backend)
+The Python code in `backend-python/` is a FastAPI server using Coqui TTS.
+- It works in isolation (checked via shell scripts).
+- It fails when orchestrated by the Mac app.
+
+## The Mission: "Fix the Glue"
+
+Your job is to refactor the **BackendService.swift** and the **Build Pipeline** to ensure the backend launches reliably.
+
+### Step 1: Secure the Backend
+Create a robust build script that uses `PyInstaller` to compile `backend-python/main.py` into a standalone binary named `dexspeak-backend`.
+- Ensure it includes `torch`, `torchaudio`, and `sopro`.
+- Verify it runs on Apple Silicon.
+
+### Step 2: Embed & Launch
+Modify the Xcode project build phase to copy `dexspeak-backend` into the App Bundle (`DexSpeak.app/Contents/Resources/`).
+- **Refactor `BackendService.swift`:**
+  - Remove the logic that copies files to `~/Library/Application Support`.
+  - Point `executableURL` directly to `Bundle.main.url(forResource: "dexspeak-backend", ...)`
+  - Keep the logic that checks `http://127.0.0.1:8765/health`.
+
+### Step 3: Handle the "Cold Start"
+The XTTS models are large (~2GB) and not bundled.
+- **Check:** Does `StudioView` handle the "Model Not Found" state gracefully?
+- **Action:** Ensure the UI explicitly tells the user "Downloading AI Models..." if the backend reports `downloaded: false`.
+
+## Technical Constraints
+- **Target OS:** macOS 14+ (Apple Silicon optimized).
+- **Permissions:** The app currently has App Sandbox **DISABLED**. Keep it disabled for now to reduce complexity, but ensure Hardened Runtime is enabled for signing.
+- **Ports:** The backend defaults to 8765. Ensure the Swift app retries on 8766/8767 if the port is busy (logic already exists in `BackendService`, verify it works).
+
+## First Step for You
+Run `ls -R app-macos-swiftui` and read `DexSpeak/Services/BackendService.swift` to understand the current broken launch logic. Then, write a script to build the backend binary.

@@ -55,6 +55,19 @@ struct ConsoleView: View {
     
     var body: some View {
         VStack(spacing: 0) {
+            // Provider Status
+            HStack(spacing: StarsilkTheme.spacingMD) {
+                providerBadge(name: "Sopro", isLoaded: true, status: "Ready (MPS)")
+                providerBadge(name: "XTTS v2", isLoaded: backendService.modelStatus?.loaded ?? false, status: backendService.modelStatus?.loaded ?? false ? "Loaded" : "Not Loaded")
+                providerBadge(name: "System", isLoaded: true, status: "macOS")
+            }
+            .padding(.horizontal, StarsilkTheme.spacingMD)
+            .padding(.vertical, StarsilkTheme.spacingSM)
+            .background(StarsilkTheme.surfaceElevated)
+            
+            Divider()
+                .background(StarsilkTheme.border)
+                
             // Toolbar
             HStack(spacing: StarsilkTheme.spacingSM) {
                 Text("Console")
@@ -148,6 +161,32 @@ struct ConsoleView: View {
                 .textSelection(.enabled)
         }
         .padding(.vertical, 1)
+    }
+    
+    @ViewBuilder
+    private func providerBadge(name: String, isLoaded: Bool, status: String) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(isLoaded ? StarsilkTheme.success : StarsilkTheme.textTertiary)
+                .frame(width: 8, height: 8)
+            
+            VStack(alignment: .leading, spacing: 0) {
+                Text(name)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(StarsilkTheme.textPrimary)
+                Text(status)
+                    .font(.system(size: 8))
+                    .foregroundColor(StarsilkTheme.textSecondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(StarsilkTheme.surface)
+        .cornerRadius(StarsilkTheme.radiusSM)
+        .overlay(
+            RoundedRectangle(cornerRadius: StarsilkTheme.radiusSM)
+                .stroke(StarsilkTheme.border, lineWidth: 1)
+        )
     }
     
     private func formatTimestamp(_ date: Date) -> String {

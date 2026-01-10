@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 /// Voice Library view for managing system and custom voices
 struct VoiceLibraryView: View {
@@ -185,8 +186,10 @@ struct VoiceLibraryView: View {
 
 struct VoiceCard: View {
     let voice: VoiceProfile
+    @EnvironmentObject var appState: AppState
     @State private var isHovered = false
     @State private var isPlaying = false
+    @State private var speechSynthesizer = AVSpeechSynthesizer()
     
     var body: some View {
         VStack(alignment: .leading, spacing: StarsilkTheme.spacingSM) {
@@ -246,7 +249,7 @@ struct VoiceCard: View {
             // Actions
             HStack(spacing: StarsilkTheme.spacingSM) {
                 Button {
-                    isPlaying.toggle()
+                    previewVoice()
                 } label: {
                     Image(systemName: isPlaying ? "stop.fill" : "play.fill")
                         .foregroundColor(StarsilkTheme.primary)
@@ -261,7 +264,7 @@ struct VoiceCard: View {
                 
                 if voice.type == .custom {
                     Button {
-                        // Delete voice
+                        deleteVoice()
                     } label: {
                         Image(systemName: "trash")
                             .foregroundColor(StarsilkTheme.error)
@@ -270,9 +273,9 @@ struct VoiceCard: View {
                 }
                 
                 Button {
-                    // Select voice
+                    selectVoice()
                 } label: {
-                    Text("Select")
+                    Text(isSelected ? "✓ Selected" : "Select")
                         .font(StarsilkTheme.fontCaption)
                 }
                 .buttonStyle(StarsilkGhostButtonStyle())
@@ -284,8 +287,8 @@ struct VoiceCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: StarsilkTheme.radiusMD)
                 .stroke(
-                    isHovered ? StarsilkTheme.borderFocused : StarsilkTheme.border,
-                    lineWidth: 1
+                    isSelected ? StarsilkTheme.primary : (isHovered ? StarsilkTheme.borderFocused : StarsilkTheme.border),
+                    lineWidth: isSelected ? 2 : 1
                 )
         )
         .shadow(
@@ -295,6 +298,55 @@ struct VoiceCard: View {
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.2)) {
                 isHovered = hovering
+            }
+        }
+    }
+    
+    private var isSelected: Bool {
+        appState.selectedVoice?.id == voice.id
+    }
+    
+    private func selectVoice() {
+        appState.selectedVoice = voice
+        // Navigate to studio if we have a project
+        if appState.currentProject != nil {
+            appState.selectedSidebarItem = .projects
+        }
+    }
+    
+    private func previewVoice() {
+        if isPlaying {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+            isPlaying = false
+        } else {
+            let utterance = AVSpeechUtterance(string: "Hello! This is the \(voice.name) voice. How does it sound?")
+            
+            // Try to find a matching system voice
+            if let avVoice = AVSpeechSynthesisVoice.speechVoices().first(where: { $0.name.contains(voice.name) }) {
+                utterance.voice = avVoice
+            } else {
+                utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+            }
+            
+            utterance.rate = 0.5
+            utterance.pitchMultiplier = 1.0
+            utterance.volume = 1.0
+            
+            speechSynthesizer.speak(utterance)
+            isPlaying = true
+            
+            // Reset after a delay
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                isPlaying = false
+            }
+        }
+    }
+    
+    private func deleteVoice() {
+        if let index = appState.voices.firstIndex(where: { $0.id == voice.id }) {
+            appState.voices.remove(at: index)
+            if appState.selectedVoice?.id == voice.id {
+                appState.selectedVoice = nil
             }
         }
     }
@@ -366,10 +418,14 @@ struct AddVoiceSheet: View {
     @State private var selectedTab = 0
     @State private var voiceName = ""
     @State private var selectedSystemVoice: String?
+    @State private var selectedProvider = "sopro"
     @State private var consentConfirmed = false
     @State private var showConsentWarning = false
+    @State private var isCloning = false
+    @State private var errorMessage: String? = nil
     
     @StateObject private var recorder = AudioRecorder()
+    @StateObject private var previewPlayer = AudioPlayer()
     
     var body: some View {
         VStack(spacing: 0) {
@@ -424,11 +480,21 @@ struct AddVoiceSheet: View {
                 
                 Spacer()
                 
-                Button("Add Voice") {
+                Button {
                     addVoice()
+                } label: {
+                    if isCloning {
+                        HStack {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Cloning...")
+                        }
+                    } else {
+                        Text("Add Voice")
+                    }
                 }
                 .buttonStyle(StarsilkPrimaryButtonStyle())
-                .disabled(!canAddVoice)
+                .disabled(!canAddVoice || isCloning)
             }
             .padding(StarsilkTheme.spacingMD)
         }
@@ -484,6 +550,39 @@ struct AddVoiceSheet: View {
     
     private var customVoiceContent: some View {
         VStack(alignment: .leading, spacing: StarsilkTheme.spacingMD) {
+            // Error message
+            if let error = errorMessage {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(error)
+                        .font(StarsilkTheme.fontCaption)
+                    Spacer()
+                    Button {
+                        errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(StarsilkTheme.spacingSM)
+                .background(StarsilkTheme.error.opacity(0.1))
+                .foregroundColor(StarsilkTheme.error)
+                .cornerRadius(StarsilkTheme.radiusSM)
+            }
+            
+            // Provider selection
+            VStack(alignment: .leading, spacing: StarsilkTheme.spacingXS) {
+                Text("Cloning Technology")
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(StarsilkTheme.textTertiary)
+                
+                Picker("Provider", selection: $selectedProvider) {
+                    Text("Sopro (Fast, Short Sample)").tag("sopro")
+                    Text("XTTS v2 (Detailed, Long Sample)").tag("xtts")
+                }
+                .pickerStyle(.segmented)
+            }
+            
             // Name input
             VStack(alignment: .leading, spacing: StarsilkTheme.spacingXS) {
                 Text("Voice Name")
@@ -500,7 +599,8 @@ struct AddVoiceSheet: View {
                     .font(StarsilkTheme.fontCaption)
                     .foregroundColor(StarsilkTheme.textTertiary)
                 
-                Text("Record or import an audio sample (6-60 seconds recommended)")
+                let recommendation = selectedProvider == "sopro" ? "6-15 seconds recommended" : "15-30 seconds recommended"
+                Text("Record or import an audio sample (\(recommendation))")
                     .font(StarsilkTheme.fontCaption)
                     .foregroundColor(StarsilkTheme.textSecondary)
                 
@@ -521,9 +621,19 @@ struct AddVoiceSheet: View {
                     
                     // Time and controls
                     HStack {
-                        Text(recorder.formattedTime)
-                            .font(StarsilkTheme.fontMono)
-                            .foregroundColor(StarsilkTheme.textPrimary)
+                        if recorder.recordingURL != nil && !recorder.isRecording {
+                            HStack(spacing: StarsilkTheme.spacingSM) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(StarsilkTheme.success)
+                                Text("Recording Ready")
+                                    .font(StarsilkTheme.fontCaption)
+                                    .foregroundColor(StarsilkTheme.textPrimary)
+                            }
+                        } else {
+                            Text(recorder.formattedTime)
+                                .font(StarsilkTheme.fontMono)
+                                .foregroundColor(StarsilkTheme.textPrimary)
+                        }
                         
                         Spacer()
                         
@@ -535,19 +645,47 @@ struct AddVoiceSheet: View {
                             }
                             .buttonStyle(StarsilkSecondaryButtonStyle())
                         } else {
+                            if let url = recorder.recordingURL {
+                                Button {
+                                    if previewPlayer.isPlaying {
+                                        previewPlayer.pause()
+                                    } else {
+                                        Task {
+                                            try? await previewPlayer.load(url: url)
+                                            previewPlayer.play()
+                                        }
+                                    }
+                                } label: {
+                                    Label(previewPlayer.isPlaying ? "Pause" : "Play", systemImage: previewPlayer.isPlaying ? "pause.fill" : "play.fill")
+                                }
+                                .buttonStyle(StarsilkGhostButtonStyle())
+                                
+                                Button {
+                                    recorder.cancelRecording()
+                                    previewPlayer.stop()
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(StarsilkGhostButtonStyle())
+                                .foregroundColor(StarsilkTheme.error)
+                            }
+                            
                             Button {
                                 try? recorder.startRecording()
+                                previewPlayer.stop()
                             } label: {
-                                Label("Record", systemImage: "mic.fill")
+                                Label(recorder.recordingURL == nil ? "Record" : "Re-record", systemImage: "mic.fill")
                             }
                             .buttonStyle(StarsilkPrimaryButtonStyle())
                             
-                            Button {
-                                // Import file
-                            } label: {
-                                Label("Import", systemImage: "folder")
+                            if recorder.recordingURL == nil {
+                                Button {
+                                    // Import file
+                                } label: {
+                                    Label("Import", systemImage: "folder")
+                                }
+                                .buttonStyle(StarsilkSecondaryButtonStyle())
                             }
-                            .buttonStyle(StarsilkSecondaryButtonStyle())
                         }
                     }
                 }
@@ -606,9 +744,48 @@ struct AddVoiceSheet: View {
             dismiss()
         } else if selectedTab == 1 {
             // Add custom voice via backend
+            print("[AddVoiceSheet] Starting custom voice add flow")
+            
+            guard let recordingURL = recorder.recordingURL else {
+                print("[AddVoiceSheet] ERROR: Missing recording URL")
+                errorMessage = "Please record a voice sample first"
+                return
+            }
+            
+            guard let audioData = try? Data(contentsOf: recordingURL) else {
+                print("[AddVoiceSheet] ERROR: Could not read audio data from \(recordingURL)")
+                errorMessage = "Failed to read recording data"
+                return
+            }
+            
+            print("[AddVoiceSheet] Read \(audioData.count) bytes of audio data")
+            isCloning = true
+            errorMessage = nil
+            
             Task {
-                // TODO: Upload to backend
-                dismiss()
+                do {
+                    print("[AddVoiceSheet] Calling backendService.createVoice...")
+                    let voice = try await backendService.createVoice(
+                        name: voiceName,
+                        audioData: audioData,
+                        filename: recordingURL.lastPathComponent,
+                        provider: selectedProvider,
+                        consentConfirmed: consentConfirmed
+                    )
+                    
+                    print("[AddVoiceSheet] SUCCESS: Voice created with ID: \(voice.id)")
+                    await MainActor.run {
+                        appState.voices.append(voice)
+                        isCloning = false
+                        dismiss()
+                    }
+                } catch {
+                    print("[AddVoiceSheet] ERROR: \(error.localizedDescription)")
+                    await MainActor.run {
+                        isCloning = false
+                        errorMessage = "Failed to clone voice: \(error.localizedDescription)"
+                    }
+                }
             }
         }
     }

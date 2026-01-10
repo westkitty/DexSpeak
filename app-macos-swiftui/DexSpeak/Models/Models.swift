@@ -6,9 +6,9 @@ struct Project: Codable, Identifiable {
     var name: String
     var createdAt: Date
     var modifiedAt: Date?
-    var scenes: [Scene]
+    var scenes: [ProjectScene]
     
-    init(id: String, name: String, createdAt: Date, scenes: [Scene] = []) {
+    init(id: String, name: String, createdAt: Date, scenes: [ProjectScene] = []) {
         self.id = id
         self.name = name
         self.createdAt = createdAt
@@ -18,7 +18,8 @@ struct Project: Codable, Identifiable {
 
 
 /// A scene within a project (e.g., a chapter or segment)
-struct Scene: Codable, Identifiable {
+/// Named ProjectScene to avoid shadowing SwiftUI's Scene protocol
+struct ProjectScene: Codable, Identifiable {
     let id: String
     var name: String
     var blocks: [TextBlock]
@@ -87,9 +88,12 @@ struct VoiceProfile: Codable, Identifiable {
     var sampleDurationSeconds: Double?
     var qualityScore: Double?
     var samplePath: String?
+    var referenceClips: [String]?
+    var preferredClipId: String?
     var embeddingPath: String?
     var description: String?
     var consentConfirmed: Bool
+    var providerParams: [String: String]? // [String: Any] is tricky with Codable, using String for now
     
     enum VoiceType: String, Codable {
         case system

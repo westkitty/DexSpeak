@@ -1,9 +1,11 @@
 import SwiftUI
+import AppKit
 
 /// DexSpeak - macOS Text-to-Speech with Voice Cloning
 /// Main application entry point
 @main
 struct DexSpeakApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()
     @StateObject private var backendService = BackendService()
     
@@ -17,63 +19,27 @@ struct DexSpeakApp: App {
                 .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            // File menu
-            CommandGroup(replacing: .newItem) {
-                Button("New Project") {
-                    appState.createNewProject()
-                }
-                .keyboardShortcut("n", modifiers: .command)
-                
-                Button("Open Project...") {
-                    appState.openProject()
-                }
-                .keyboardShortcut("o", modifiers: .command)
-                
-                Divider()
-                
-                Button("Export Audio...") {
-                    appState.showExportSheet = true
-                }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(appState.currentProject == nil)
-            }
-            
-            // View menu
-            CommandGroup(after: .sidebar) {
-                Button("Toggle Console") {
-                    appState.showConsole.toggle()
-                }
-                .keyboardShortcut("j", modifiers: [.command, .shift])
-            }
-            
-            // Playback menu
-            CommandMenu("Playback") {
-                Button("Play/Pause") {
-                    appState.togglePlayback()
-                }
-                .keyboardShortcut(.space, modifiers: [])
-                
-                Button("Stop") {
-                    appState.stopPlayback()
-                }
-                .keyboardShortcut(".", modifiers: .command)
-                
-                Divider()
-                
-                Button("Preview Selection") {
-                    appState.previewSelection()
-                }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
-            }
-        }
         
-        // Settings window
         Settings {
             SettingsView()
                 .environmentObject(appState)
                 .environmentObject(backendService)
         }
+    }
+}
+
+/// App delegate for handling app lifecycle events
+class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // App launched
+    }
+    
+    func applicationWillTerminate(_ notification: Notification) {
+        // App terminating
+    }
+    
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return true
     }
 }
 

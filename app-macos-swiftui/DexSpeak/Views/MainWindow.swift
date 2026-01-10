@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Main application window with three-panel layout
@@ -87,6 +88,7 @@ struct MainWindow: View {
 
 struct SidebarView: View {
     @EnvironmentObject var appState: AppState
+    @EnvironmentObject var backendService: BackendService
     
     var body: some View {
         VStack(spacing: 0) {
@@ -100,11 +102,22 @@ struct SidebarView: View {
                 
                 // Connection indicator
                 Circle()
-                    .fill(StarsilkTheme.success)
+                    .fill(backendService.isConnected ? StarsilkTheme.success : StarsilkTheme.warning)
                     .frame(width: 8, height: 8)
-                    .starsilkGlow(StarsilkTheme.success, radius: 4)
+                    .starsilkGlow(backendService.isConnected ? StarsilkTheme.success : StarsilkTheme.warning, radius: 4)
             }
             .padding(StarsilkTheme.spacingMD)
+
+            HStack(spacing: StarsilkTheme.spacingXS) {
+                Text("Backend")
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(StarsilkTheme.textTertiary)
+                Text(backendService.isConnected ? "Online" : (backendService.isStarting ? "Starting" : "Offline"))
+                    .font(StarsilkTheme.fontCaption)
+                    .foregroundColor(backendService.isConnected ? StarsilkTheme.success : StarsilkTheme.warning)
+            }
+            .padding(.horizontal, StarsilkTheme.spacingMD)
+            .padding(.bottom, StarsilkTheme.spacingSM)
             
             Divider()
                 .background(StarsilkTheme.border)
@@ -392,10 +405,19 @@ struct BackendStatusOverlay: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 40)
                     
-                    Button("Retry") {
-                        backendService.start()
+                    HStack(spacing: StarsilkTheme.spacingMD) {
+                        Button("Retry") {
+                            backendService.start()
+                        }
+                        .buttonStyle(StarsilkPrimaryButtonStyle())
+
+                        Button("Open Logs Folder") {
+                            let logsURL = FileManager.default.homeDirectoryForCurrentUser
+                                .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+                            NSWorkspace.shared.open(logsURL)
+                        }
+                        .buttonStyle(StarsilkSecondaryButtonStyle())
                     }
-                    .buttonStyle(StarsilkPrimaryButtonStyle())
                 }
             }
             .starsilkPanel(glow: true)
@@ -405,23 +427,7 @@ struct BackendStatusOverlay: View {
 }
 
 
-// MARK: - Placeholder Views
-
-struct VoiceLibraryView: View {
-    var body: some View {
-        VStack {
-            Text("Voice Library")
-                .font(StarsilkTheme.fontTitle)
-                .foregroundColor(StarsilkTheme.textPrimary)
-            
-            Text("Manage your system and custom voices")
-                .font(StarsilkTheme.fontBody)
-                .foregroundColor(StarsilkTheme.textSecondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
+// MARK: - Project List View (placeholder for when no project selected)
 
 struct ProjectListView: View {
     var body: some View {
@@ -435,90 +441,6 @@ struct ProjectListView: View {
                 .foregroundColor(StarsilkTheme.textSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
-struct StudioView: View {
-    var body: some View {
-        VStack {
-            Text("TTS Studio")
-                .font(StarsilkTheme.fontTitle)
-                .foregroundColor(StarsilkTheme.textPrimary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
-struct QueueView: View {
-    var body: some View {
-        VStack {
-            Text("Queue")
-                .font(StarsilkTheme.fontTitle)
-                .foregroundColor(StarsilkTheme.textPrimary)
-            
-            Text("Manage your rendering queue")
-                .font(StarsilkTheme.fontBody)
-                .foregroundColor(StarsilkTheme.textSecondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
-struct SettingsView: View {
-    var body: some View {
-        VStack {
-            Text("Settings")
-                .font(StarsilkTheme.fontTitle)
-                .foregroundColor(StarsilkTheme.textPrimary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-
-struct ConsoleView: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Console")
-                    .font(StarsilkTheme.fontCaption)
-                    .foregroundColor(StarsilkTheme.textTertiary)
-                
-                Spacer()
-                
-                Button {
-                    // Clear console
-                } label: {
-                    Image(systemName: "trash")
-                        .foregroundColor(StarsilkTheme.textTertiary)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, StarsilkTheme.spacingMD)
-            .padding(.vertical, StarsilkTheme.spacingSM)
-            
-            Divider()
-                .background(StarsilkTheme.border)
-            
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("[INFO] Backend connected on port 8765")
-                        .font(StarsilkTheme.fontMono)
-                        .foregroundColor(StarsilkTheme.textSecondary)
-                    
-                    Text("[INFO] Loaded 2 system voices")
-                        .font(StarsilkTheme.fontMono)
-                        .foregroundColor(StarsilkTheme.textSecondary)
-                }
-                .padding(StarsilkTheme.spacingMD)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .background(StarsilkTheme.background)
-        }
-        .background(StarsilkTheme.surface)
     }
 }
 

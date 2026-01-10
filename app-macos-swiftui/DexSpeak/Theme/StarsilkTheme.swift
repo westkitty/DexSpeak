@@ -209,17 +209,23 @@ struct StarsilkPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(StarsilkTheme.fontSubheading)
-            .foregroundColor(isEnabled ? StarsilkTheme.background : StarsilkTheme.textTertiary)
+            .foregroundColor(isEnabled ? StarsilkTheme.background : StarsilkTheme.textPrimary)
             .padding(.horizontal, StarsilkTheme.spacingMD)
             .padding(.vertical, StarsilkTheme.spacingSM)
             .background(
-                isEnabled ? StarsilkTheme.primaryGradient : LinearGradient(
-                    colors: [StarsilkTheme.textTertiary],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
+                Group {
+                    if isEnabled {
+                        StarsilkTheme.primaryGradient
+                    } else {
+                        StarsilkTheme.surface
+                    }
+                }
             )
             .cornerRadius(StarsilkTheme.radiusSM)
+            .overlay(
+                RoundedRectangle(cornerRadius: StarsilkTheme.radiusSM)
+                    .stroke(isEnabled ? .clear : StarsilkTheme.border, lineWidth: 1)
+            )
             .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
             .shadow(
                 color: isEnabled && !configuration.isPressed ? StarsilkTheme.glowPrimary : .clear,

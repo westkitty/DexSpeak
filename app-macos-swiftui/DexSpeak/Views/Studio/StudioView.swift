@@ -7,6 +7,7 @@ struct StudioView: View {
     
     @State private var text = ""
     @State private var selectedBlockId: String?
+    @State private var jobPollingTimer: Timer?
     @StateObject private var audioPlayer = AudioPlayer()
     
     var body: some View {
@@ -35,57 +36,99 @@ struct StudioView: View {
             playbackBar
         }
         .background(StarsilkTheme.background)
+        .onAppear {
+            backendService.refreshModelStatus()
+            startJobPolling()
+        }
+        .onDisappear {
+            stopJobPolling()
+        }
     }
     
     // MARK: - Toolbar
     
     private var toolbar: some View {
-        HStack(spacing: StarsilkTheme.spacingMD) {
-            // Project name
-            if let project = appState.currentProject {
-                HStack(spacing: StarsilkTheme.spacingSM) {
-                    Image(systemName: "doc.text")
-                        .foregroundColor(StarsilkTheme.textTertiary)
-                    
-                    Text(project.name)
+        VStack(spacing: StarsilkTheme.spacingXS) {
+            HStack(spacing: StarsilkTheme.spacingMD) {
+                // Project name
+                if appState.currentProject != nil {
+                    HStack(spacing: StarsilkTheme.spacingSM) {
+                        Image(systemName: "doc.text")
+                            .foregroundColor(StarsilkTheme.textTertiary)
+                        
+                        TextField("Project Name", text: Binding(
+                            get: { appState.currentProject?.name ?? "" },
+                            set: { newValue in
+                                appState.currentProject?.name = newValue
+                                // Also update in projects list
+                                if let index = appState.projects.firstIndex(where: { $0.id == appState.currentProject?.id }) {
+                                    appState.projects[index].name = newValue
+                                }
+                            }
+                        ))
+                        .textFieldStyle(.plain)
                         .font(StarsilkTheme.fontSubheading)
                         .foregroundColor(StarsilkTheme.textPrimary)
+                        .frame(minWidth: 200)
+                    }
+                }
+                
+                Spacer()
+                
+                // Quick actions
+                HStack(spacing: StarsilkTheme.spacingSM) {
+                    Button {
+                        addScene()
+                    } label: {
+                        Label("Add Scene", systemImage: "plus.rectangle")
+                    }
+                    .buttonStyle(StarsilkGhostButtonStyle())
+                    
+                    Divider()
+                        .frame(height: 20)
+                    
+                    Button {
+                        // Preview
+                        Task {
+                            await previewText()
+                        }
+                    } label: {
+                        Label("Preview", systemImage: "play")
+                    }
+                    .buttonStyle(StarsilkGhostButtonStyle())
+                    .disabled(!isPreviewEnabled)
+                    .help(previewHelpText)
+                    
+                    Button {
+                        // Render all
+                        enqueueRender()
+                    } label: {
+                        Label("Render", systemImage: "waveform")
+                    }
+                    .buttonStyle(StarsilkPrimaryButtonStyle())
+                    .disabled(!isRenderEnabled)
+                    .help(renderHelpText)
+                    
+                    Divider()
+                        .frame(height: 20)
+                    
+                    Button {
+                        openOutputDirectory()
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(StarsilkGhostButtonStyle())
+                    .help("Open Output Directory")
                 }
             }
             
-            Spacer()
-            
-            // Quick actions
-            HStack(spacing: StarsilkTheme.spacingSM) {
-                Button {
-                    // Add scene
-                } label: {
-                    Label("Add Scene", systemImage: "plus.rectangle")
+            if !isRenderEnabled {
+                HStack {
+                    Spacer()
+                    Text(renderStatusLine)
+                        .font(StarsilkTheme.fontCaption)
+                        .foregroundColor(StarsilkTheme.textTertiary)
                 }
-                .buttonStyle(StarsilkGhostButtonStyle())
-                
-                Divider()
-                    .frame(height: 20)
-                
-                Button {
-                    // Preview
-                    Task {
-                        await previewText()
-                    }
-                } label: {
-                    Label("Preview", systemImage: "play")
-                }
-                .buttonStyle(StarsilkGhostButtonStyle())
-                .disabled(text.isEmpty || appState.selectedVoice == nil)
-                
-                Button {
-                    // Render all
-                    enqueueRender()
-                } label: {
-                    Label("Render", systemImage: "waveform")
-                }
-                .buttonStyle(StarsilkPrimaryButtonStyle())
-                .disabled(text.isEmpty || appState.selectedVoice == nil)
             }
         }
         .padding(StarsilkTheme.spacingMD)
@@ -188,10 +231,20 @@ struct StudioView: View {
                         ForEach(project.scenes.flatMap(\.blocks), id: \.id) { block in
                             TimelineBlockView(
                                 block: block,
-                                isSelected: block.id == selectedBlockId
-                            ) {
-                                selectedBlockId = block.id
-                            }
+                                isSelected: block.id == selectedBlockId,
+                                onSelect: {
+                                    selectedBlockId = block.id
+                                },
+                                onPlay: {
+                                    playBlock(block)
+                                },
+                                onShowInFinder: {
+                                    showBlockInFinder(block)
+                                },
+                                onSaveAs: {
+                                    saveAsBlock(block)
+                                }
+                            )
                         }
                         
                         if project.scenes.isEmpty {
@@ -293,33 +346,259 @@ struct StudioView: View {
         guard let voice = appState.selectedVoice else { return }
         
         do {
-            let previewText = String(text.prefix(100))
-            let audioURL = try await backendService.synthesizeSystemVoice(
-                text: previewText,
-                voiceId: voice.id
-            )
-            try await audioPlayer.load(url: audioURL)
-            audioPlayer.play()
+            // For system voices, keep legacy path or use /render
+            if voice.provider == "system" {
+                let audioURL = try await backendService.synthesizeSystemVoice(
+                    text: text,
+                    voiceId: voice.id
+                )
+                try await audioPlayer.load(url: audioURL)
+                audioPlayer.play()
+            } else {
+                // For Sopro/XTTS, use unified /render with preview mode
+                // Note: Real-time streaming would require AVPlayer, 
+                // but for now we'll do a quick fetch-and-play.
+                let response = try await backendService.enqueueTTS(
+                    text: text,
+                    voiceId: voice.id,
+                    parameters: SpeechParameters(),
+                    mode: "preview_stream" // This will return a file if not actually streaming PCM
+                )
+                
+                // Wait for the preview job (it's synchronous on backend for short text)
+                // Actually, our /render returns a job_id. We need to fetch the audio.
+                let audioURL = backendService.baseURL.appendingPathComponent("tts/audio/\(response.jobId)")
+                try await audioPlayer.load(url: audioURL)
+                audioPlayer.play()
+            }
         } catch {
             print("Preview failed: \(error)")
         }
     }
     
     private func enqueueRender() {
-        guard let voice = appState.selectedVoice else { return }
+        guard let voice = appState.selectedVoice, !text.isEmpty else { return }
         
         Task {
             do {
+                // 1. Enqueue with backend
                 let response = try await backendService.enqueueTTS(
                     text: text,
                     voiceId: voice.id,
                     parameters: SpeechParameters()
                 )
-                print("Enqueued job: \(response.job_id)")
+                
+                // 2. Create block and update project state
+                let newBlock = TextBlock(
+                    id: response.jobId,
+                    text: text,
+                    voiceId: voice.id,
+                    status: .queued
+                )
+                
+                await MainActor.run {
+                    if appState.currentProject?.scenes.isEmpty ?? true {
+                        let firstScene = ProjectScene(name: "Initial Scene", blocks: [newBlock])
+                        appState.currentProject?.scenes.append(firstScene)
+                    } else {
+                        appState.currentProject?.scenes[0].blocks.append(newBlock)
+                    }
+                    self.text = "" // Clear editor after render
+                }
+                
+                print("Enqueued job: \(response.jobId)")
             } catch {
                 print("Enqueue failed: \(error)")
             }
         }
+    }
+    
+    private func addScene() {
+        let sceneName = "Scene \( (appState.currentProject?.scenes.count ?? 0) + 1)"
+        let newScene = ProjectScene(name: sceneName)
+        appState.currentProject?.scenes.append(newScene)
+    }
+    
+    // MARK: - Job Polling
+    
+    private func startJobPolling() {
+        jobPollingTimer?.invalidate()
+        jobPollingTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
+            Task {
+                await checkJobStatus()
+            }
+        }
+    }
+    
+    private func stopJobPolling() {
+        jobPollingTimer?.invalidate()
+        jobPollingTimer = nil
+    }
+    
+    private func checkJobStatus() async {
+        guard let project = appState.currentProject else { return }
+        
+        // Get all blocks that are queued or rendering
+        let pendingBlocks = project.scenes.flatMap { $0.blocks }.filter {
+            $0.status == .queued || $0.status == .rendering
+        }
+        
+        guard !pendingBlocks.isEmpty else { return }
+        
+        do {
+            let queueStatus = try await backendService.getQueueStatus()
+            
+            await MainActor.run {
+                // Update each block based on backend job status
+                for job in queueStatus.jobs {
+                    updateBlock(jobId: job.id, status: job.status, outputPath: job.outputPath)
+                }
+            }
+        } catch {
+            print("Failed to check job status: \(error)")
+        }
+    }
+    
+    private func updateBlock(jobId: String, status: TTSJob.JobStatus, outputPath: String?) {
+        guard var project = appState.currentProject else { return }
+        
+        for (sceneIndex, scene) in project.scenes.enumerated() {
+            for (blockIndex, block) in scene.blocks.enumerated() {
+                if block.id == jobId {
+                    var updatedBlock = block
+                    
+                    // Update status
+                    switch status {
+                    case .pending:
+                        updatedBlock.status = .queued
+                    case .processing:
+                        updatedBlock.status = .rendering
+                    case .completed:
+                        updatedBlock.status = .completed
+                        if let path = outputPath {
+                            updatedBlock.renderedAudioURL = URL(fileURLWithPath: path)
+                            print("Block \(jobId) completed: \(path)")
+                        }
+                    case .failed:
+                        updatedBlock.status = .failed
+                    case .cancelled:
+                        updatedBlock.status = .failed
+                    }
+                    
+                    // Update in project
+                    project.scenes[sceneIndex].blocks[blockIndex] = updatedBlock
+                    appState.currentProject = project
+                    
+                    // Also update in projects list
+                    if let projectIndex = appState.projects.firstIndex(where: { $0.id == project.id }) {
+                        appState.projects[projectIndex] = project
+                    }
+                }
+            }
+        }
+    }
+    
+    private func playBlock(_ block: TextBlock) {
+        guard let url = block.renderedAudioURL else { return }
+        Task {
+            do {
+                try await audioPlayer.load(url: url)
+                audioPlayer.play()
+            } catch {
+                print("Failed to play block: \(error)")
+            }
+        }
+    }
+    
+    private func showBlockInFinder(_ block: TextBlock) {
+        guard let url = block.renderedAudioURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+    
+    private func saveAsBlock(_ block: TextBlock) {
+        guard let sourceURL = block.renderedAudioURL else { return }
+        
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.wav]
+        panel.nameFieldStringValue = sourceURL.lastPathComponent
+        
+        if panel.runModal() == .OK, let destinationURL = panel.url {
+            try? FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+        }
+    }
+    
+    private func openOutputDirectory() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let outputDir = appSupport.appendingPathComponent("DexSpeak/Renders")
+        
+        // Ensure directory exists so it opens correctly
+        try? FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        
+        NSWorkspace.shared.open(outputDir)
+    }
+
+    private var isPreviewEnabled: Bool {
+        !text.isEmpty && appState.selectedVoice != nil && backendService.isConnected
+    }
+
+    private var isRenderEnabled: Bool {
+        guard !text.isEmpty, let voice = appState.selectedVoice, backendService.isConnected else {
+            return false
+        }
+
+        if voice.provider == "xtts" {
+            return backendService.modelStatus?.downloaded == true
+        }
+        
+        return true // Sopro and System are always "enabled" if connected
+    }
+
+    private var previewHelpText: String {
+        if isPreviewEnabled {
+            return "Preview the current text with the selected voice."
+        }
+
+        return "Preview disabled: add text, select a voice, and ensure the backend is connected."
+    }
+
+    private var renderHelpText: String {
+        if isRenderEnabled {
+            return "Render the current text into the queue."
+        }
+
+        return "Render disabled: \(renderMissingReasons.joined(separator: ", "))."
+    }
+
+    private var renderMissingReasons: [String] {
+        var reasons: [String] = []
+
+        if text.isEmpty {
+            reasons.append("add text")
+        }
+
+        if appState.selectedVoice == nil {
+            reasons.append("select a voice")
+        }
+
+        if !backendService.isConnected {
+            reasons.append("connect backend")
+        }
+
+        if let voice = appState.selectedVoice,
+           requiresXttsModel(for: voice),
+           backendService.modelStatus?.downloaded != true {
+            reasons.append("download XTTS model")
+        }
+
+        return reasons
+    }
+
+    private var renderStatusLine: String {
+        "Render disabled: \(renderMissingReasons.joined(separator: ", "))."
+    }
+
+    private func requiresXttsModel(for voice: VoiceProfile) -> Bool {
+        voice.provider == "xtts"
     }
 }
 
@@ -330,6 +609,9 @@ struct TimelineBlockView: View {
     let block: TextBlock
     let isSelected: Bool
     let onSelect: () -> Void
+    let onPlay: () -> Void
+    let onShowInFinder: () -> Void
+    let onSaveAs: () -> Void
     
     var body: some View {
         Button(action: onSelect) {
@@ -339,20 +621,30 @@ struct TimelineBlockView: View {
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
                 
-                // Waveform placeholder
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(StarsilkTheme.primary.opacity(0.3))
-                    .frame(width: 60, height: 24)
-                    .overlay {
-                        // Fake waveform
-                        HStack(spacing: 1) {
-                            ForEach(0..<12, id: \.self) { i in
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(StarsilkTheme.primary)
-                                    .frame(width: 3, height: CGFloat.random(in: 4...20))
+                // Audio controls
+                if block.status == .completed {
+                    Button(action: onPlay) {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(StarsilkTheme.primary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    // Waveform placeholder
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(StarsilkTheme.primary.opacity(0.3))
+                        .frame(width: 40, height: 24)
+                        .overlay {
+                            // Fake waveform
+                            HStack(spacing: 1) {
+                                ForEach(0..<8, id: \.self) { i in
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(StarsilkTheme.primary)
+                                        .frame(width: 3, height: CGFloat.random(in: 4...20))
+                                }
                             }
                         }
-                    }
+                }
                 
                 // Text preview
                 VStack(alignment: .leading, spacing: 2) {
@@ -367,6 +659,27 @@ struct TimelineBlockView: View {
                 }
                 
                 Spacer()
+                
+                // Actions
+                if block.status == .completed {
+                    HStack(spacing: StarsilkTheme.spacingXS) {
+                        Button(action: onShowInFinder) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 14))
+                                .foregroundColor(StarsilkTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show in Finder")
+                        
+                        Button(action: onSaveAs) {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 14))
+                                .foregroundColor(StarsilkTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Save As...")
+                    }
+                }
                 
                 // Duration
                 if block.renderedAudioURL != nil {

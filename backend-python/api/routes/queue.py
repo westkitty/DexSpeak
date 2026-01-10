@@ -126,7 +126,7 @@ async def enqueue_job(request: EnqueueRequest):
         "chunks_completed": 0,
         "status": "pending",
         "priority": request.priority,
-        "created_at": datetime.now().isoformat(),
+        "created_at": datetime.utcnow().isoformat() + "Z",
         "params": {
             "speed": request.speed,
             "pitch": request.pitch,

@@ -329,3 +329,30 @@ def convert_format(
         raise RuntimeError(f"FFmpeg conversion failed: {result.stderr}")
     
     return output_path
+
+
+def normalize_text(text: str) -> str:
+    """
+    Clean and normalize text for TTS.
+    - Expand symbols ($, %)
+    - Fix common abbreviations
+    - Handle extra whitespace
+    """
+    import re
+    
+    # 1. Basics
+    text = text.strip()
+    text = re.sub(r'\s+', ' ', text)
+    
+    # 2. Symbols (Simple expansion)
+    text = re.sub(r'\$', ' dollars ', text)
+    text = re.sub(r'%', ' percent ', text)
+    text = re.sub(r'&', ' and ', text)
+    
+    # 3. Handle ellipses and multiple punctuation
+    text = re.sub(r'\.\.\.+', '...', text)
+    
+    # 4. Clean up any double spaces from expansions
+    text = re.sub(r'\s+', ' ', text).strip()
+    
+    return text

@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 
 /// Manages audio playback for previewing and playing rendered TTS
+@MainActor
 class AudioPlayer: NSObject, ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var currentTime: Double = 0
@@ -22,9 +23,11 @@ class AudioPlayer: NSObject, ObservableObject {
             isLoading = true
         }
         
+        print("[AudioPlayer] Loading URL: \(url)")
+        
         do {
-            let data = try Data(contentsOf: url)
-            let newPlayer = try AVAudioPlayer(data: data)
+            
+            let newPlayer = try AVAudioPlayer(contentsOf: url)
             newPlayer.delegate = self
             newPlayer.prepareToPlay()
             
@@ -53,8 +56,12 @@ class AudioPlayer: NSObject, ObservableObject {
     }
     
     func play() {
-        guard let player = player else { return }
+        guard let player = player else { 
+            print("[AudioPlayer] Error: No player to play")
+            return 
+        }
         
+        print("[AudioPlayer] Starting playback")
         player.play()
         isPlaying = true
         startDisplayLink()
@@ -102,8 +109,10 @@ class AudioPlayer: NSObject, ObservableObject {
     private func startDisplayLink() {
         displayLink?.invalidate()
         displayLink = Timer.scheduledTimer(withTimeInterval: 1/30, repeats: true) { [weak self] _ in
-            guard let self = self, let player = self.player else { return }
-            self.currentTime = player.currentTime
+            Task { @MainActor in
+                guard let self = self, let player = self.player else { return }
+                self.currentTime = player.currentTime
+            }
         }
     }
     
@@ -138,16 +147,16 @@ class AudioPlayer: NSObject, ObservableObject {
 // MARK: - AVAudioPlayerDelegate
 
 extension AudioPlayer: AVAudioPlayerDelegate {
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
             self.isPlaying = false
             self.currentTime = 0
             self.stopDisplayLink()
         }
     }
     
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        DispatchQueue.main.async {
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        Task { @MainActor in
             self.isPlaying = false
             self.stopDisplayLink()
         }
@@ -162,6 +171,7 @@ extension AudioPlayer: AVAudioPlayerDelegate {
 // MARK: - Audio Recorder
 
 /// Records audio from the microphone for voice cloning
+@MainActor
 class AudioRecorder: NSObject, ObservableObject {
     @Published var isRecording: Bool = false
     @Published var recordingTime: Double = 0
@@ -185,6 +195,8 @@ class AudioRecorder: NSObject, ObservableObject {
     // MARK: - Recording
     
     func startRecording() throws {
+        print("[AudioRecorder] startRecording() called")
+        
         // Create temporary file URL
         let tempDir = FileManager.default.temporaryDirectory
         let filename = "voice_sample_\(UUID().uuidString).wav"
@@ -205,16 +217,19 @@ class AudioRecorder: NSObject, ObservableObject {
         audioRecorder?.prepareToRecord()
         
         if audioRecorder?.record() == true {
+            print("[AudioRecorder] Recording started successfully at \(url)")
             isRecording = true
             recordingURL = url
             startTime = Date()
             startLevelTimer()
         } else {
+            print("[AudioRecorder] ERROR: Failed to start recording")
             throw RecorderError.failedToStart
         }
     }
     
     func stopRecording() -> URL? {
+        print("[AudioRecorder] stopRecording() called. Current recordingURL: \(String(describing: recordingURL))")
         audioRecorder?.stop()
         isRecording = false
         stopLevelTimer()
@@ -222,9 +237,10 @@ class AudioRecorder: NSObject, ObservableObject {
         let url = recordingURL
         audioRecorder = nil
         startTime = nil
-        recordingTime = 0
+        // recordingTime = 0 // Keep recordingTime for UI feedback
         audioLevel = 0
         
+        print("[AudioRecorder] stopRecording() finished. Returning URL: \(String(describing: url))")
         return url
     }
     
@@ -248,18 +264,20 @@ class AudioRecorder: NSObject, ObservableObject {
     private func startLevelTimer() {
         levelTimer?.invalidate()
         levelTimer = Timer.scheduledTimer(withTimeInterval: 1/30, repeats: true) { [weak self] _ in
-            guard let self = self, let recorder = self.audioRecorder else { return }
-            
-            recorder.updateMeters()
-            
-            // Convert dB to linear scale (0-1)
-            let db = recorder.averagePower(forChannel: 0)
-            let linear = pow(10, db / 20)
-            self.audioLevel = min(max(linear, 0), 1)
-            
-            // Update time
-            if let start = self.startTime {
-                self.recordingTime = Date().timeIntervalSince(start)
+            Task { @MainActor in
+                guard let self = self, let recorder = self.audioRecorder else { return }
+                
+                recorder.updateMeters()
+                
+                // Convert dB to linear scale (0-1)
+                let db = recorder.averagePower(forChannel: 0)
+                let linear = pow(10, db / 20)
+                self.audioLevel = min(max(linear, 0), 1)
+                
+                // Update time
+                if let start = self.startTime {
+                    self.recordingTime = Date().timeIntervalSince(start)
+                }
             }
         }
     }
