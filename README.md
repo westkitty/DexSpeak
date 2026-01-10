@@ -11,21 +11,24 @@ A feature-rich desktop app for high-quality TTS using system voices and custom v
 ## Features
 
 - **System Voices**: Access all installed macOS voices
-- **Voice Cloning**: Create custom voices from 6-60 second samples (XTTS v2)
+- **Sopro Small-Sample Clone**: Fast local cloning from short references
+- **XTTS v2 Local Clone**: High-quality voice cloning for longer samples
+- **Streaming Preview vs Final Render**: Quick preview and queued final renders
 - **Batch Queue**: Render multiple projects with progress tracking
 - **Export Formats**: WAV (16/24-bit), MP3, M4A
 - **Starsilk UI**: Dark, terminal-sci-fi aesthetic with ambient animations
 - **Local-First**: All processing on-device by default
-- **Ethics Built-In**: Consent requirements, watermarking, anti-impersonation guardrails
+- **Consent + Watermark Safeguards**: Explicit consent gating and default watermarking
 
 ## Requirements
 
 - **macOS**: 14.0 (Sonoma) or later
 - **Hardware**: Apple Silicon Mac (M1/M2/M3), 8GB+ RAM
 - **Storage**: ~3GB for app + models
-- **Xcode**: 15.0+ (for building from source)
+- **Xcode**: 15.x or latest (for building from source)
 - **Python**: 3.11+ (for backend development)
-- **Homebrew**: Optional, for ffmpeg
+- **ffmpeg**: Required for format conversion and exports
+- **Homebrew**: Optional, for installing ffmpeg
 
 ## Quick Start
 
@@ -61,17 +64,34 @@ open DexSpeak.xcodeproj
 # 4. Build and run (Cmd+R)
 ```
 
+For Xcode dev runs with a local backend checkout, set:
+
+- `DEXSPEAK_DEV_BACKEND_PATH=/absolute/path/to/DexSpeak/backend-python`
+
+### Smoke Render (Backend Pipeline Check)
+
+```bash
+backend-python/venv/bin/python backend-python/scripts/smoke_render.py
+```
+
+This runs a short system-voice render end-to-end and verifies:
+- Output is written under `backend-python/.smoke_appsupport/Renders`
+- No output lands in the Logs directory
+- The WAV file is non-empty and valid
+
 ### Building the Final .app
 
 ```bash
-# Package backend as standalone binary
-cd packaging
-./build-backend.sh
+# One-command build (backend + app)
+./scripts/build_all.sh
 
-# Build complete app bundle
-./build-app.sh
 # Output: dist/DexSpeak.app
 ```
+
+### Reproducible Builds
+
+- Python dependencies are pinned in `backend-python/requirements.lock`.
+- Use `backend-python/scripts/build_backend.sh` to build the backend binary from pinned deps.
 
 ## Architecture
 
@@ -96,7 +116,7 @@ cd packaging
 
 ## Voice Cloning
 
-DexSpeak uses [Coqui XTTS v2](https://huggingface.co/coqui/XTTS-v2) for local voice cloning.
+DexSpeak supports Sopro (small-sample clone) and [Coqui XTTS v2](https://huggingface.co/coqui/XTTS-v2).
 
 ### Sample Requirements
 
@@ -136,6 +156,20 @@ See [docs/ETHICS.md](docs/ETHICS.md) for full usage policy.
 
 ## Troubleshooting
 
+### ffmpeg missing
+
+Install via Homebrew:
+
+```bash
+brew install ffmpeg
+```
+
+### Model download issues
+
+- Ensure ~2GB free disk space
+- If required, set `HUGGINGFACE_TOKEN` in your environment
+- Models live in `~/Library/Application Support/DexSpeak/Models`
+
 ### Backend won't start
 
 ```bash
@@ -148,16 +182,10 @@ source venv/bin/activate
 python main.py --log-level debug
 ```
 
-### Model download fails
+### MPS vs CPU fallback
 
-1. Check internet connection
-2. Ensure ~2GB free disk space
-3. Try manual download:
-   ```bash
-   cd ~/Library/Application Support/DexSpeak/Models
-   git lfs install
-   git clone https://huggingface.co/coqui/XTTS-v2
-   ```
+- If MPS causes instability, disable it in Settings (Performance).
+- CPU fallback is supported but slower.
 
 ### Audio clipping/distortion
 
@@ -178,8 +206,20 @@ python main.py --log-level debug
 ```bash
 cd backend-python
 source venv/bin/activate
-pytest tests/ -v
+pytest -m "not slow" tests/ -v
+pytest -m "slow" tests/ -v
+pytest tests/test_api_integration.py -v
 ```
+
+### Backend Self-Test
+
+```bash
+./backend-python/scripts/selftest.sh
+```
+
+### Manual QA Checklist
+
+See `docs/QA.md`.
 
 ### Project Structure
 

@@ -39,6 +39,9 @@ class TTSRequest(BaseModel):
     normalize_loudness: bool = True
     target_loudness_lufs: float = Field(-16.0, ge=-30.0, le=-6.0)
     add_watermark: bool = True
+    
+    # Mode
+    mode: str = Field("final", pattern="^(preview_stream|final)$")
 
 
 class TTSResponse(BaseModel):
@@ -81,6 +84,21 @@ def get_cache_dir() -> Path:
     from main import settings
     return settings.get_cache_path()
 
+def validate_output_wav(path: Path, min_bytes: int = 1024) -> None:
+    """Raise HTTPException if the WAV output is empty or invalid."""
+    if not path.exists():
+        raise HTTPException(status_code=500, detail="Audio output was not created")
+    size = path.stat().st_size
+    if size <= 44 or size < min_bytes:
+        raise HTTPException(status_code=500, detail=f"Audio output too small ({size} bytes)")
+    try:
+        import wave
+        with wave.open(str(path), "rb") as wav_file:
+            if wav_file.getnframes() == 0:
+                raise HTTPException(status_code=500, detail="Audio output contains no frames")
+    except wave.Error as exc:
+        raise HTTPException(status_code=500, detail=f"Audio output invalid: {exc}")
+
 
 def chunk_text(text: str, max_chars: int = 200) -> List[str]:
     """
@@ -90,6 +108,16 @@ def chunk_text(text: str, max_chars: int = 200) -> List[str]:
     then word boundaries as a last resort.
     """
     import re
+
+    def adjust_for_tags(value: str, split_point: int) -> int:
+        open_idx = value.rfind("[", 0, split_point)
+        close_idx = value.rfind("]", 0, split_point)
+        if open_idx > close_idx:
+            end_idx = value.find("]", split_point)
+            if end_idx != -1:
+                return end_idx + 1
+            return open_idx
+        return split_point
     
     if len(text) <= max_chars:
         return [text.strip()]
@@ -133,7 +161,9 @@ def chunk_text(text: str, max_chars: int = 200) -> List[str]:
                 else:
                     # Hard split (shouldn't happen often with reasonable text)
                     split_point = max_chars
-        
+        split_point = adjust_for_tags(remaining, split_point)
+        if split_point <= 0:
+            split_point = max_chars
         chunks.append(remaining[:split_point].strip())
         remaining = remaining[split_point:].strip()
     
@@ -200,53 +230,117 @@ def parse_inline_tags(text: str) -> List[dict]:
 # Routes
 # ============================================================================
 
-@router.post("/synthesize", response_model=TTSResponse)
-async def synthesize_speech(request: TTSRequest, background_tasks: BackgroundTasks):
+@router.post("/render", response_model=TTSResponse)
+async def render_tts(request: TTSRequest, background_tasks: BackgroundTasks):
     """
-    Synthesize speech from text.
-    
-    For short text (< 500 chars), returns audio directly.
-    For longer text, queues the job and returns a job ID.
+    Unified render endpoint.
+    Routes to the appropriate provider based on the voice profile.
+    Supports 'preview_stream' mode for real-time playback.
     """
     from main import app_state
-    
-    # Validate voice exists
     from api.routes.voices import load_voice_index
+    from audio.cleaner import normalize_text
     
-    if not request.voice_id.startswith("system-"):
+    # 0. Normalize text
+    clean_text = normalize_text(request.text)
+    
+    # 1. Get voice profile
+    voice = None
+    if request.voice_id.startswith("system-"):
+        voice = {
+            "id": request.voice_id,
+            "provider": "system",
+            "type": "system"
+        }
+    else:
         index = load_voice_index()
-        if request.voice_id not in index.get("voices", {}):
-            raise HTTPException(status_code=404, detail="Voice not found")
+        voice = index.get("voices", {}).get(request.voice_id)
+        
+    if not voice:
+        raise HTTPException(status_code=404, detail="Voice not found")
+        
+    # 2. Determine provider
+    provider_name = voice.get("provider", "xtts")
     
-    # Generate job ID
-    job_id = f"tts-{uuid.uuid4().hex[:12]}"
+    render_mode = getattr(request, "mode", "final")
+
+    # 3. Handle System provider
+    if provider_name == "system":
+        if render_mode == "preview_stream":
+            return await synthesize_system_voice(request)
+        if not app_state.queue_manager:
+            raise HTTPException(status_code=503, detail="Queue manager not initialized")
+        
+        job_id = f"job-{uuid.uuid4().hex[:12]}"
+        chunks = [TTSChunk(text=clean_text, index=0)]
+        job = TTSJob(
+            id=job_id,
+            voice_id=request.voice_id,
+            text=clean_text,
+            chunks=chunks,
+            status="queued",
+            created_at=datetime.utcnow().isoformat() + "Z",
+            params=request.model_dump()
+        )
+        job_payload = job.model_dump()
+        job_payload["chunk_count"] = len(chunks)
+        job_payload["chunks_completed"] = 0
+        await app_state.queue_manager.enqueue(job_payload)
+        
+        return TTSResponse(
+            job_id=job_id,
+            status="queued",
+        )
+        
+    # 4. Handle Sopro/XTTS via ProviderRegistry
+    if not app_state.provider_registry:
+        raise HTTPException(status_code=500, detail="Provider registry not initialized")
+        
+    provider = app_state.provider_registry.get_provider(provider_name)
+    if not provider:
+        # Fallback to XTTS if Sopro fails health check (as per selection rules)
+        provider = app_state.provider_registry.get_provider("xtts")
+        
+    # 5. Handle Streaming Preview
+    if render_mode == "preview_stream":
+        if not (await provider.list_capabilities()).get("streaming"):
+            raise HTTPException(status_code=400, detail=f"Provider {provider_name} does not support streaming")
+            
+        return StreamingResponse(
+            provider.stream(clean_text, voice, request.model_dump()),
+            media_type="audio/wav"
+        )
     
-    # Chunk the text
-    chunks = chunk_text(request.text, max_chars=200)
+    # 6. Queue Final Render
+    job_id = f"job-{uuid.uuid4().hex[:12]}"
     
-    # Create job
+    # Use chunking if it's Sopro (Phase D)
+    chunks = []
+    if provider_name == "sopro":
+        # Import chunking logic (Phase D)
+        from audio.chunking import chunk_text
+        text_chunks = chunk_text(clean_text, max_chars=200)
+        chunks = [TTSChunk(text=c, index=i) for i, c in enumerate(text_chunks)]
+    else:
+        chunks = [TTSChunk(text=clean_text, index=0)]
+        
     job = TTSJob(
         id=job_id,
         voice_id=request.voice_id,
-        text=request.text,
-        chunks=[TTSChunk(text=c, index=i) for i, c in enumerate(chunks)],
+        text=clean_text,
+        chunks=chunks,
         status="queued",
-        created_at=datetime.now().isoformat(),
-        params={
-            "speed": request.speed,
-            "pitch": request.pitch,
-            "output_format": request.output_format,
-            "sample_rate": request.sample_rate,
-            "normalize_loudness": request.normalize_loudness,
-            "target_loudness_lufs": request.target_loudness_lufs,
-            "add_watermark": request.add_watermark,
-        }
+        created_at=datetime.utcnow().isoformat() + "Z",
+        params=request.model_dump()
     )
     
-    # Queue the job
-    if app_state.queue_manager:
-        await app_state.queue_manager.enqueue(job.model_dump())
-    
+    if not app_state.queue_manager:
+        raise HTTPException(status_code=503, detail="Queue manager not initialized")
+    job_payload = job.model_dump()
+    job_payload["chunk_count"] = len(chunks)
+    job_payload["chunks_completed"] = 0
+    await app_state.queue_manager.enqueue(job_payload)
+        
     return TTSResponse(
         job_id=job_id,
         status="queued",
@@ -263,6 +357,8 @@ async def synthesize_system_voice(request: TTSRequest):
     """
     import subprocess
     import tempfile
+    import numpy as np
+    import soundfile as sf
     
     if not request.voice_id.startswith("system-"):
         raise HTTPException(
@@ -281,6 +377,20 @@ async def synthesize_system_voice(request: TTSRequest):
     wav_path = output_dir / f"{job_id}.wav"
     
     try:
+        if os.getenv("DEXSPEAK_TEST_MODE") == "1":
+            output_dir.mkdir(parents=True, exist_ok=True)
+            duration = 0.3
+            sr = request.sample_rate
+            t = np.linspace(0, duration, int(sr * duration), endpoint=False)
+            tone = 0.1 * np.sin(2 * np.pi * 440.0 * t)
+            sf.write(str(wav_path), tone, sr)
+            validate_output_wav(wav_path)
+            return TTSResponse(
+                job_id=job_id,
+                status="completed",
+                audio_url=f"/tts/audio/{job_id}",
+            )
+
         # Generate speech using 'say'
         rate_wpm = int(180 * request.speed)  # Base rate is ~180 WPM
         
@@ -325,6 +435,8 @@ async def synthesize_system_voice(request: TTSRequest):
         
         if not wav_path.exists():
             raise HTTPException(status_code=500, detail="Audio conversion failed")
+        
+        validate_output_wav(wav_path)
         
         return TTSResponse(
             job_id=job_id,

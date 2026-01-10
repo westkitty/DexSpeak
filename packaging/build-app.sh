@@ -48,10 +48,10 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 # 3. Embed backend binary
 echo ""
 echo "Embedding backend binary..."
-RESOURCES_DIR="$APP_BUNDLE/Contents/Resources/Backend"
+RESOURCES_DIR="$APP_BUNDLE/Contents/Resources/backend"
 mkdir -p "$RESOURCES_DIR"
-cp "$BACKEND_BINARY" "$RESOURCES_DIR/"
-chmod +x "$RESOURCES_DIR/backend-macos-arm64"
+cp "$BACKEND_BINARY" "$RESOURCES_DIR/dexspeak-backend"
+chmod +x "$RESOURCES_DIR/dexspeak-backend"
 
 # 4. Create Info additions
 echo ""

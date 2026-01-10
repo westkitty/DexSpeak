@@ -10,15 +10,37 @@ import os
 import sys
 import asyncio
 import signal
+import socket
+import errno
+import torch
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Optional, List
+from datetime import datetime
+
+# Monkeypatch torch.load to fix PyTorch 2.6+ security restriction for legacy TTS models
+original_torch_load = torch.load
+def patched_torch_load(*args, **kwargs):
+    if "weights_only" not in kwargs:
+        kwargs["weights_only"] = False
+    return original_torch_load(*args, **kwargs)
+torch.load = patched_torch_load
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from pydantic_settings import BaseSettings
+
+if __name__ == "__main__":
+    sys.modules.setdefault("main", sys.modules[__name__])
+
+
+def get_runtime_root() -> Path:
+    """Return the runtime root for bundled or source execution."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return Path(__file__).resolve().parent
 
 
 class Settings(BaseSettings):
@@ -83,9 +105,28 @@ class Settings(BaseSettings):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def get_renders_path(self) -> Path:
+        """Get renders directory, ensuring it isn't nested under Logs."""
+        base_dir = self.get_app_support_path()
+        if base_dir.name.lower() == "logs":
+            logger.warning("App support dir points to Logs; redirecting renders to parent directory.")
+            base_dir = base_dir.parent
+        path = base_dir / "Renders"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+
+def configure_cache_env(settings: Settings) -> None:
+    """Ensure model/cache paths resolve into Application Support."""
+    models_path = settings.get_models_path()
+    os.environ.setdefault("HF_HOME", str(models_path / "HF"))
+    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", str(models_path / "HF" / "hub"))
+    os.environ.setdefault("TTS_HOME", str(models_path / "TTS"))
+
 
 # Global settings instance
 settings = Settings()
+configure_cache_env(settings)
 
 
 def setup_logging():
@@ -124,6 +165,7 @@ class AppState:
         self.xtts_model = None
         self.xtts_config = None
         self.queue_manager = None
+        self.provider_registry: Optional['ProviderRegistry'] = None
         self.is_shutting_down = False
 
 
@@ -141,12 +183,18 @@ async def lifespan(app: FastAPI):
     settings.get_voices_path()
     settings.get_cache_path()
     settings.get_logs_path()
+    settings.get_renders_path()
     
     # Initialize queue manager
     from job_queue.manager import QueueManager
     app_state.queue_manager = QueueManager(settings)
     await app_state.queue_manager.initialize()
     
+    # Initialize provider registry
+    from dexspeak.providers.registry import ProviderRegistry
+    app_state.provider_registry = ProviderRegistry(settings)
+    
+    # Queue manager will be initialized, but we'll load models on demand
     logger.info(f"Backend ready at http://{settings.host}:{settings.port}")
     
     yield
@@ -157,6 +205,14 @@ async def lifespan(app: FastAPI):
     
     if app_state.queue_manager:
         await app_state.queue_manager.shutdown()
+    
+    # Unload XTTS model
+    try:
+        from providers.xtts_provider import get_xtts_provider
+        xtts = get_xtts_provider(settings)
+        xtts.unload_model()
+    except:
+        pass
     
     logger.info("Shutdown complete.")
 
@@ -240,13 +296,15 @@ async def get_status():
 # ============================================================================
 
 # Import and include API routers
-from api.routes import health, voices, tts, queue as queue_routes
+from api.routes import health, voices, tts, queue as queue_routes, models, providers
 from api.routes import streaming, voice_bank, quality, batch_export
 
 app.include_router(health.router, tags=["Health"])
 app.include_router(voices.router, prefix="/voices", tags=["Voices"])
 app.include_router(tts.router, prefix="/tts", tags=["TTS"])
 app.include_router(queue_routes.router, prefix="/queue", tags=["Queue"])
+app.include_router(models.router, prefix="/models", tags=["Models"])
+app.include_router(providers.router, prefix="/providers", tags=["Providers"])
 
 # New feature routes
 app.include_router(streaming.router, prefix="/tts", tags=["Streaming"])
@@ -283,6 +341,7 @@ def main():
     settings.log_level = args.log_level
     if args.app_support_dir:
         settings.app_support_dir = args.app_support_dir
+    configure_cache_env(settings)
     
     # Setup logging
     setup_logging()
@@ -292,15 +351,50 @@ def main():
     signal.signal(signal.SIGTERM, handle_shutdown)
     
     logger.info(f"Starting DexSpeak backend on {settings.host}:{settings.port}")
+
+    can_listen, bind_error = can_bind(settings.host, settings.port)
+    if not can_listen:
+        detail = f"Backend cannot bind to {settings.host}:{settings.port}: {bind_error}"
+        if bind_error is not None:
+            if bind_error.errno in (errno.EPERM, errno.EACCES):
+                detail += " (Operation not permitted). This usually means the OS blocked local server sockets for this process."
+            elif bind_error.errno == errno.EADDRINUSE:
+                detail += " (Address already in use). Another process may already be using this port."
+        logger.error(detail)
+        write_startup_error(detail)
+        return
     
     # Run server
     uvicorn.run(
-        "main:app",
+        app,
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level,
         reload=False,  # Disable reload in production
     )
+
+
+def write_startup_error(message: str) -> None:
+    """Persist startup errors for the macOS app to surface."""
+    try:
+        error_path = settings.get_logs_path() / "backend-startup-error.txt"
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        error_path.write_text(f"{timestamp} | {message}\n")
+    except Exception:
+        # Best-effort only; logging may not be ready yet.
+        pass
+
+
+def can_bind(host: str, port: int) -> tuple[bool, Optional[OSError]]:
+    """Return whether the backend can bind to the requested host/port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+        return True, None
+    except OSError as exc:
+        return False, exc
+    finally:
+        sock.close()
 
 
 if __name__ == "__main__":

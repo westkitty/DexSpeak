@@ -363,13 +363,66 @@ class QueueManager:
         logger.info(f"Worker {worker_id} processing job {job_id}")
         
         try:
-            # Check if using system voice or custom voice
-            voice_id = job["voice_id"]
+            # Get provider from registry
+            from main import app_state
             
-            if voice_id.startswith("system-"):
-                await self._process_system_voice_job(job)
+            # Fetch voice profile to determine provider
+            from api.routes.voices import load_voice_index
+            index = load_voice_index()
+            voice = index.get("voices", {}).get(job["voice_id"])
+            
+            if not voice and job["voice_id"].startswith("system-"):
+                final_wav = await self._process_system_voice_job(job)
+            elif not voice:
+                raise RuntimeError(f"Voice {job['voice_id']} not found")
             else:
-                await self._process_xtts_job(job)
+                provider_name = voice.get("provider", "xtts")
+                provider = app_state.provider_registry.get_provider(provider_name)
+                
+                if not provider:
+                    # Fallback to XTTS
+                    provider = app_state.provider_registry.get_provider("xtts")
+                
+                # Process chunks
+                chunks = job.get("chunks", [])
+                output_dir = self.settings.get_cache_path() / "jobs" / job["id"]
+                output_dir.mkdir(parents=True, exist_ok=True)
+                
+                chunk_files = []
+                for i, chunk in enumerate(chunks):
+                    chunk_path = output_dir / f"chunk_{i}.wav"
+                    result = await provider.synthesize(
+                        text=chunk["text"],
+                        voice_profile=voice,
+                        params=job.get("params", {}),
+                        out_path=chunk_path
+                    )
+                    
+                    if result.get("status") == "completed":
+                        chunk_files.append(chunk_path)
+                        # Update progress in DB if needed
+                    else:
+                        raise RuntimeError(f"Chunk {i} failed: {result.get('message')}")
+                
+                # Stitch chunks
+                if len(chunk_files) > 1:
+                    from audio.stitching import stitch_chunks
+                    final_wav = output_dir / "output.wav"
+                    stitched = stitch_chunks(chunk_files, final_wav)
+                    if not stitched or not final_wav.exists():
+                        raise RuntimeError("Chunk stitching failed")
+                elif len(chunk_files) == 1:
+                    # Just one chunk, move it to output.wav
+                    import shutil
+                    final_wav = output_dir / "output.wav"
+                    shutil.copy2(chunk_files[0], final_wav)
+                else:
+                    raise RuntimeError("No chunks synthesized")
+            
+            self._validate_output_audio(final_wav)
+            
+            # Finalize to Renders folder
+            await self._finalize_output(job["id"], final_wav, job["text"])
             
             # Mark as completed
             await self.db.execute(
@@ -402,6 +455,53 @@ class QueueManager:
             )
             await self.db.commit()
             await self._update_counters()
+
+    def _get_safe_text_preview(self, text: str, length: int = 30) -> str:
+        """Create a filesystem-safe filename from text."""
+        import re
+        # Keep only alphanumeric and spaces, then replace spaces with underscores
+        safe = re.sub(r'[^a-zA-Z0-9\s]', '', text[:100])
+        safe = safe.strip().replace(' ', '_')
+        return safe[:length] if safe else "speech"
+
+    def _validate_output_audio(self, wav_path: Path, min_bytes: int = 1024) -> None:
+        """Ensure the output WAV is non-empty and readable."""
+        if not wav_path.exists():
+            raise RuntimeError("Output file was not created")
+        
+        size = wav_path.stat().st_size
+        if size <= 44 or size < min_bytes:
+            raise RuntimeError(f"Output file too small ({size} bytes)")
+        
+        try:
+            import wave
+            with wave.open(str(wav_path), "rb") as wav_file:
+                if wav_file.getnframes() == 0:
+                    raise RuntimeError("Output WAV contains no audio frames")
+        except wave.Error as exc:
+            raise RuntimeError(f"Output WAV is invalid: {exc}") from exc
+
+    async def _finalize_output(self, job_id: str, temp_wav_path: Path, text: str):
+        """Move output to the user-friendly Renders directory with a readable name."""
+        import shutil
+        
+        renders_dir = self.settings.get_renders_path()
+        
+        # Create readable filename
+        safe_text = self._get_safe_text_preview(text)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        final_filename = f"{safe_text}_{timestamp}.wav"
+        final_path = renders_dir / final_filename
+        
+        # Copy to final location
+        shutil.copy2(temp_wav_path, final_path)
+        
+        # Update job with the user-friendly path
+        await self.db.execute(
+            "UPDATE jobs SET output_path = ? WHERE id = ?",
+            (str(final_path), job_id)
+        )
+        logger.info(f"Final output saved to: {final_path}")
     
     async def _process_system_voice_job(self, job: Dict[str, Any]):
         """Process a job using macOS system voice."""
@@ -416,6 +516,16 @@ class QueueManager:
         
         aiff_path = output_dir / "output.aiff"
         wav_path = output_dir / "output.wav"
+
+        if os.getenv("DEXSPEAK_TEST_MODE") == "1":
+            import numpy as np
+            import soundfile as sf
+            duration = 0.3
+            sr = params.get("sample_rate", 24000)
+            t = np.linspace(0, duration, int(sr * duration), endpoint=False)
+            tone = 0.1 * np.sin(2 * np.pi * 440.0 * t)
+            sf.write(str(wav_path), tone, sr)
+            return wav_path
         
         # Generate with 'say' command
         rate_wpm = int(180 * params.get("speed", 1.0))
@@ -426,7 +536,6 @@ class QueueManager:
                 "-v", voice_name,
                 "-r", str(rate_wpm),
                 "-o", str(aiff_path),
-                "--data-format=LEI16@22050",
                 job["text"],
             ],
             capture_output=True,
@@ -435,7 +544,8 @@ class QueueManager:
         )
         
         if result.returncode != 0:
-            raise RuntimeError(f"System voice synthesis failed: {result.stderr}")
+            detail = result.stderr.strip() or result.stdout.strip()
+            raise RuntimeError(f"System voice synthesis failed: {detail}")
         
         # Convert to WAV
         result = subprocess.run(
@@ -443,35 +553,56 @@ class QueueManager:
             capture_output=True,
             timeout=60,
         )
+        if result.returncode != 0:
+            raise RuntimeError(f"Audio conversion failed: {result.stderr}")
         
         # Clean up AIFF
         aiff_path.unlink(missing_ok=True)
         
         if not wav_path.exists():
             raise RuntimeError("Audio conversion failed")
-        
-        # Update job with output path
-        await self.db.execute(
-            "UPDATE jobs SET output_path = ? WHERE id = ?",
-            (str(wav_path), job["id"])
-        )
+        return wav_path
     
     async def _process_xtts_job(self, job: Dict[str, Any]):
         """Process a job using XTTS v2 voice cloning."""
-        # TODO: Implement XTTS inference
-        # For now, raise an error so we know to implement this
+        from providers.xtts_provider import get_xtts_provider
+        from pathlib import Path
         
-        # Check if model is available
-        model_path = self.settings.get_models_path() / "XTTS-v2"
-        if not model_path.exists():
+        voice_id = job["voice_id"]
+        text = job["text"]
+        params = job.get("params", {})
+        
+        # Get XTTS provider
+        provider = get_xtts_provider(self.settings)
+        
+        # Get voice sample audio file
+        voice_dir = self.settings.get_app_support_path() / "Voices" / voice_id
+        sample_path = voice_dir / "sample.wav"
+        
+        if not sample_path.exists():
             raise RuntimeError(
-                "XTTS v2 model not downloaded. Please download from Settings."
+                f"Voice sample not found for {voice_id} at {sample_path}"
             )
         
-        # Placeholder - actual implementation in Phase 4
-        raise NotImplementedError(
-            "XTTS voice synthesis not yet implemented. Use system voices for now."
+        # Create output directory
+        output_dir = self.settings.get_cache_path() / "jobs" / job["id"]
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / "output.wav"
+        
+        # Synthesize directly from audio file - no embedding needed!
+        result = await provider.synthesize(
+            text=text,
+            speaker_wav=sample_path,
+            output_path=output_path,
+            language=params.get("language", "en"),
+            speed=params.get("speed", 1.0),
         )
+        
+        if result is None:
+            raise RuntimeError("XTTS synthesis failed - check backend logs for details")
+        
+        # Update job with output path
+        await self._finalize_output(job["id"], output_path, job["text"])
     
     def _row_to_dict(self, row: aiosqlite.Row) -> Dict[str, Any]:
         """Convert a database row to a dictionary."""

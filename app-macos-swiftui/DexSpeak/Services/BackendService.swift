@@ -7,16 +7,80 @@ class BackendService: ObservableObject {
     @Published var isStarting: Bool = false
     @Published var lastError: String?
     @Published var serverStatus: ServerStatus?
+    @Published var modelStatus: ModelStatusResponse?
     
     private var process: Process?
     private var healthCheckTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     
     private let host = "127.0.0.1"
-    private let port = 8765
+    private let fallbackPorts = [8765, 8766, 8767]
+    private var portIndex = 0
+    private var port = 8765
+    private var isStopping = false
+
+    private func log(_ message: String) {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+        let logPath = logsDir.appendingPathComponent("app.log")
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let line = "\(timestamp) | BackendService | \(message)\n"
+
+        do {
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: logPath.path) {
+                FileManager.default.createFile(atPath: logPath.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: logPath)
+            handle.seekToEndOfFile()
+            if let data = line.data(using: .utf8) {
+                handle.write(data)
+            }
+            try handle.close()
+        } catch {
+            // Best-effort only.
+        }
+    }
     
-    private var baseURL: URL {
+    var baseURL: URL {
         URL(string: "http://\(host):\(port)")!
+    }
+    
+    private var decoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    private struct APIError: LocalizedError {
+        let message: String
+
+        var errorDescription: String? {
+            message
+        }
+    }
+
+    private func errorMessage(from data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let detail = json["detail"] else {
+            return nil
+        }
+
+        if let message = detail as? String {
+            return message
+        }
+
+        if let items = detail as? [[String: Any]] {
+            let messages = items.compactMap { $0["msg"] as? String }
+            if !messages.isEmpty {
+                return messages.joined(separator: " ")
+            }
+        }
+
+        return nil
     }
     
     struct ServerStatus: Codable {
@@ -26,7 +90,7 @@ class BackendService: ObservableObject {
         let queue: QueueStatus
         
         struct ModelStatus: Codable {
-            let xtts_loaded: Bool
+            let xttsLoaded: Bool
         }
         
         struct QueueStatus: Codable {
@@ -42,20 +106,29 @@ class BackendService: ObservableObject {
         
         isStarting = true
         lastError = nil
+        isStopping = false
+        portIndex = 0
+        port = fallbackPorts[portIndex]
+        log("start requested (port \(port))")
         
         // First check if backend is already running
         checkHealth { [weak self] success in
-            if success {
-                self?.isConnected = true
-                self?.isStarting = false
-                self?.startHealthCheckTimer()
-            } else {
-                self?.startBackendProcess()
+            DispatchQueue.main.async {
+                if success {
+                    self?.isConnected = true
+                    self?.isStarting = false
+                    self?.log("backend already healthy")
+                    self?.startHealthCheckTimer()
+                    self?.refreshModelStatus()
+                } else {
+                    self?.startBackendProcess()
+                }
             }
         }
     }
     
     func stop() {
+        isStopping = true
         healthCheckTimer?.invalidate()
         healthCheckTimer = nil
         
@@ -69,29 +142,314 @@ class BackendService: ObservableObject {
     // MARK: - Process Management
     
     private func startBackendProcess() {
-        // Look for backend in different locations
-        let possiblePaths = [
-            // Development: run from source
-            Bundle.main.resourcePath.map { URL(fileURLWithPath: $0).appendingPathComponent("Backend/backend-macos-arm64") },
-            // Packaged: binary in Resources
-            Bundle.main.url(forResource: "backend-macos-arm64", withExtension: nil),
-            // Development fallback: run Python directly
-            nil
-        ].compactMap { $0 }
+        let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("DexSpeak")
+        guard let appSupportURL else {
+            DispatchQueue.main.async {
+                self.lastError = "Could not resolve Application Support path."
+                self.isStarting = false
+            }
+            log("failed to resolve Application Support")
+            return
+        }
+
+        if let devPath = resolveDevBackendPath() {
+            startDevBackend(devPath: devPath, appSupportURL: appSupportURL)
+            return
+        }
+
+        guard let backendExecutable = resolveBundledBackend(appSupportURL: appSupportURL) else {
+            DispatchQueue.main.async {
+                self.lastError = "Backend not found in app bundle. Rebuild the app or reinstall."
+                self.isStarting = false
+            }
+            log("bundled backend missing")
+            return
+        }
         
-        // For now, assume we're running in development mode
-        // and the backend should be started separately
-        print("[BackendService] Waiting for backend to be started externally...")
+        print("[BackendService] Starting backend binary at \(backendExecutable.path)...")
+        log("starting backend binary at \(backendExecutable.path)")
+
+        clearBackendStartupError()
         
-        // Try to connect with retries
-        retryHealthCheck(attempts: 10, delay: 1.0)
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+        let logPath = logsDir.appendingPathComponent("backend-process.log").path
+        
+        // Launch backend binary with log redirection
+        let process = Process()
+        process.executableURL = backendExecutable
+        process.arguments = [
+            "--host", host,
+            "--port", "\(port)",
+            "--app-support-dir", appSupportURL.path
+        ]
+        
+        // Environment variables
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["DEXSPEAK_HOST"] = host
+        env["DEXSPEAK_PORT"] = "\(port)"
+        process.environment = env
+
+        if let logHandle = backendLogFileHandle() {
+            process.standardOutput = logHandle
+            process.standardError = logHandle
+        }
+
+        process.terminationHandler = { [weak self] terminatedProcess in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.isStarting = false
+
+                if !self.isStopping {
+                    let status = terminatedProcess.terminationStatus
+                    if let startupError = self.readBackendStartupError() {
+                        self.lastError = startupError
+                        self.log("backend exited: \(startupError)")
+                    } else {
+                        self.lastError = "Backend exited (status \(status)). See backend-process.log for details."
+                        self.log("backend exited with status \(status)")
+                    }
+                }
+            }
+
+            if !self.isStopping && self.portIndex + 1 < self.fallbackPorts.count {
+                self.portIndex += 1
+                self.port = self.fallbackPorts[self.portIndex]
+                self.startBackendProcess()
+            }
+        }
+        
+        do {
+            try process.run()
+            self.process = process
+            print("[BackendService] Backend started with PID: \(process.processIdentifier) on port \(port)")
+            log("backend started pid \(process.processIdentifier) on port \(port)")
+            
+            // Try to connect with significantly increased retries for model loading/startup
+            // 120 attempts * 2 seconds = 4 minutes total wait time
+            retryHealthCheck(attempts: 120, delay: 2.0)
+        } catch {
+            print("[BackendService] Failed to launch backend: \(error)")
+            DispatchQueue.main.async {
+                self.lastError = "Failed to launch backend: \(error.localizedDescription)"
+                self.isStarting = false
+            }
+            log("failed to launch backend: \(error.localizedDescription)")
+        }
+    }
+
+    private func resolveDevBackendPath() -> URL? {
+        guard let devPath = ProcessInfo.processInfo.environment["DEXSPEAK_DEV_BACKEND_PATH"] else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: devPath)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func resolveBundledBackend(appSupportURL: URL) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+
+        if let bundled = Bundle.main.url(
+            forResource: "dexspeak-backend",
+            withExtension: nil,
+            subdirectory: "backend"
+        ) {
+            candidates.append(bundled)
+        }
+
+        if let resourceURL = Bundle.main.resourceURL {
+            let legacyBackend = resourceURL.appendingPathComponent("Backend/backend-macos-arm64")
+            let legacyBackendLower = resourceURL.appendingPathComponent("backend/backend-macos-arm64")
+            let legacyNamed = resourceURL.appendingPathComponent("Backend/dexspeak-backend")
+
+            for url in [legacyBackend, legacyBackendLower, legacyNamed] where fm.fileExists(atPath: url.path) {
+                candidates.append(url)
+            }
+        }
+
+        guard let bundled = candidates.first else {
+            return nil
+        }
+
+        if bundled.lastPathComponent != "dexspeak-backend" || bundled.path.contains("/Backend/") {
+            log("using legacy backend bundle path: \(bundled.path)")
+        }
+
+        let installDir = appSupportURL.appendingPathComponent("backend", isDirectory: true)
+        let installed = installDir.appendingPathComponent("dexspeak-backend")
+
+        do {
+            try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
+            let shouldCopy = try needsBackendUpdate(bundled: bundled, installed: installed)
+            if shouldCopy {
+                if fm.fileExists(atPath: installed.path) {
+                    try fm.removeItem(at: installed)
+                }
+                try fm.copyItem(at: bundled, to: installed)
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: installed.path)
+            }
+        } catch {
+            log("failed to install backend: \(error.localizedDescription)")
+            return nil
+        }
+
+        return installed
+    }
+
+    private func needsBackendUpdate(bundled: URL, installed: URL) throws -> Bool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: installed.path) {
+            return true
+        }
+
+        let bundledAttrs = try fm.attributesOfItem(atPath: bundled.path)
+        let installedAttrs = try fm.attributesOfItem(atPath: installed.path)
+
+        let bundledSize = bundledAttrs[.size] as? NSNumber
+        let installedSize = installedAttrs[.size] as? NSNumber
+        let bundledMtime = bundledAttrs[.modificationDate] as? Date
+        let installedMtime = installedAttrs[.modificationDate] as? Date
+
+        if bundledSize != installedSize {
+            return true
+        }
+        if let bundledMtime, let installedMtime, bundledMtime > installedMtime {
+            return true
+        }
+        return false
+    }
+
+    private func startDevBackend(devPath: URL, appSupportURL: URL) {
+        let pythonPath = devPath.appendingPathComponent("venv/bin/python")
+        let scriptPath = devPath.appendingPathComponent("main.py")
+
+        if !FileManager.default.fileExists(atPath: pythonPath.path) {
+            DispatchQueue.main.async {
+                self.lastError = "Backend Python not found at \(pythonPath.path)."
+                self.isStarting = false
+            }
+            log("python missing at \(pythonPath.path)")
+            return
+        }
+
+        print("[BackendService] Starting backend dev server at \(devPath.path)...")
+        log("starting backend dev at \(devPath.path)")
+
+        clearBackendStartupError()
+
+        let process = Process()
+        process.executableURL = pythonPath
+        process.arguments = [
+            scriptPath.path,
+            "--host", host,
+            "--port", "\(port)",
+            "--app-support-dir", appSupportURL.path
+        ]
+
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["DEXSPEAK_HOST"] = host
+        env["DEXSPEAK_PORT"] = "\(port)"
+        process.environment = env
+
+        if let logHandle = backendLogFileHandle() {
+            process.standardOutput = logHandle
+            process.standardError = logHandle
+        }
+
+        process.terminationHandler = { [weak self] terminatedProcess in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.isStarting = false
+
+                if !self.isStopping {
+                    let status = terminatedProcess.terminationStatus
+                    if let startupError = self.readBackendStartupError() {
+                        self.lastError = startupError
+                        self.log("backend exited: \(startupError)")
+                    } else {
+                        self.lastError = "Backend exited (status \(status)). See backend-process.log for details."
+                        self.log("backend exited with status \(status)")
+                    }
+                }
+            }
+
+            if !self.isStopping && self.portIndex + 1 < self.fallbackPorts.count {
+                self.portIndex += 1
+                self.port = self.fallbackPorts[self.portIndex]
+                self.startDevBackend(devPath: devPath, appSupportURL: appSupportURL)
+            }
+        }
+
+        do {
+            try process.run()
+            self.process = process
+            log("backend started pid \(process.processIdentifier) on port \(port)")
+            retryHealthCheck(attempts: 120, delay: 2.0)
+        } catch {
+            DispatchQueue.main.async {
+                self.lastError = "Failed to launch backend: \(error.localizedDescription)"
+                self.isStarting = false
+            }
+            log("failed to launch backend: \(error.localizedDescription)")
+        }
+    }
+
+    private func readBackendStartupError() -> String? {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+        let errorPath = logsDir.appendingPathComponent("backend-startup-error.txt")
+        guard FileManager.default.fileExists(atPath: errorPath.path) else {
+            return nil
+        }
+        do {
+            let contents = try String(contentsOf: errorPath)
+            return contents.split(separator: "\n").last.map(String.init)
+        } catch {
+            return nil
+        }
+    }
+
+    private func clearBackendStartupError() {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+        let errorPath = logsDir.appendingPathComponent("backend-startup-error.txt")
+        try? FileManager.default.removeItem(at: errorPath)
+    }
+
+    private func backendLogFileHandle() -> FileHandle? {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DexSpeak/Logs")
+        let logPath = logsDir.appendingPathComponent("backend-process.log")
+
+        do {
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: logPath.path) {
+                FileManager.default.createFile(atPath: logPath.path, contents: nil)
+            }
+
+            let handle = try FileHandle(forWritingTo: logPath)
+            handle.seekToEndOfFile()
+            return handle
+        } catch {
+            return nil
+        }
     }
     
     private func retryHealthCheck(attempts: Int, delay: TimeInterval) {
         guard attempts > 0 else {
             DispatchQueue.main.async { [weak self] in
                 self?.isStarting = false
-                self?.lastError = "Could not connect to backend service. Please ensure it's running on port \(self?.port ?? 8765)."
+                if let startupError = self?.readBackendStartupError() {
+                    self?.lastError = startupError
+                } else {
+                    self?.lastError = "Could not connect to backend service. Please ensure it's running on port \(self?.port ?? 8765). This can happen if another instance is stuck or if startup took longer than 4 minutes."
+                }
             }
             return
         }
@@ -118,6 +476,9 @@ class BackendService: ObservableObject {
                 DispatchQueue.main.async {
                     self?.isConnected = success
                 }
+                if success {
+                    self?.refreshModelStatus()
+                }
             }
         }
     }
@@ -133,6 +494,9 @@ class BackendService: ObservableObject {
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             if let error = error {
                 print("[BackendService] Health check failed: \(error.localizedDescription)")
+                DispatchQueue.main.async {
+                    self?.lastError = "Connection failed: \(error.localizedDescription)"
+                }
                 completion(false)
                 return
             }
@@ -145,7 +509,7 @@ class BackendService: ObservableObject {
             }
             
             do {
-                let status = try JSONDecoder().decode(ServerStatus.self, from: data)
+                let status = try self?.decoder.decode(ServerStatus.self, from: data)
                 DispatchQueue.main.async {
                     self?.serverStatus = status
                 }
@@ -168,7 +532,7 @@ class BackendService: ObservableObject {
             let voices: [VoiceProfile]
         }
         
-        let response = try JSONDecoder().decode(Response.self, from: data)
+        let response = try decoder.decode(Response.self, from: data)
         return response.voices
     }
     
@@ -176,12 +540,12 @@ class BackendService: ObservableObject {
     func getQueueStatus() async throws -> QueueStatusResponse {
         let url = baseURL.appendingPathComponent("queue/status")
         let (data, _) = try await URLSession.shared.data(from: url)
-        return try JSONDecoder().decode(QueueStatusResponse.self, from: data)
+        return try decoder.decode(QueueStatusResponse.self, from: data)
     }
     
-    /// Enqueue a TTS job
-    func enqueueTTS(text: String, voiceId: String, parameters: SpeechParameters) async throws -> EnqueueResponse {
-        let url = baseURL.appendingPathComponent("queue/enqueue")
+    /// Enqueue a TTS job using the unified render endpoint
+    func enqueueTTS(text: String, voiceId: String, parameters: SpeechParameters, mode: String = "final") async throws -> EnqueueResponse {
+        let url = baseURL.appendingPathComponent("tts/render")
         
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -191,17 +555,33 @@ class BackendService: ObservableObject {
             "text": text,
             "voice_id": voiceId,
             "speed": parameters.speed,
-            "pitch": parameters.pitch
+            "pitch": parameters.pitch,
+            "mode": mode
         ]
         
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         
-        let (data, _) = try await URLSession.shared.data(for: request)
-        return try JSONDecoder().decode(EnqueueResponse.self, from: data)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        
+        if let httpResponse = response as? HTTPURLResponse,
+           !(200...299).contains(httpResponse.statusCode) {
+            let message = errorMessage(from: data)
+                ?? "Backend request failed with status \(httpResponse.statusCode)."
+            throw APIError(message: message)
+        }
+        
+        // The EnqueueResponse might need to match TTSResponse schema which has job_id
+        struct InternalResponse: Codable {
+            let jobId: String
+            let status: String
+        }
+        
+        let res = try decoder.decode(InternalResponse.self, from: data)
+        return EnqueueResponse(jobId: res.jobId, position: 0, estimatedSeconds: nil)
     }
     
     /// Create a custom voice from audio sample
-    func createVoice(name: String, audioData: Data, filename: String, consentConfirmed: Bool) async throws -> VoiceProfile {
+    func createVoice(name: String, audioData: Data, filename: String, provider: String = "sopro", paramsJson: String? = nil, consentConfirmed: Bool) async throws -> VoiceProfile {
         let url = baseURL.appendingPathComponent("voices/clone")
         
         var request = URLRequest(url: url)
@@ -211,6 +591,17 @@ class BackendService: ObservableObject {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         
         var body = Data()
+        
+        // Provider field
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"provider\"\r\n\r\n".data(using: .utf8)!)
+        body.append("\(provider)\r\n".data(using: .utf8)!)
+        
+        if let params = paramsJson {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"params_json\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(params)\r\n".data(using: .utf8)!)
+        }
         
         // Name field
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
@@ -233,8 +624,20 @@ class BackendService: ObservableObject {
         
         request.httpBody = body
         
-        let (data, _) = try await URLSession.shared.data(for: request)
-        return try JSONDecoder().decode(VoiceProfile.self, from: data)
+        let (data, response) = try await URLSession.shared.data(for: request)
+
+        if let httpResponse = response as? HTTPURLResponse,
+           !(200...299).contains(httpResponse.statusCode) {
+            let message = errorMessage(from: data)
+                ?? "Backend request failed with status \(httpResponse.statusCode)."
+            throw APIError(message: message)
+        }
+
+        guard !data.isEmpty else {
+            throw APIError(message: "Backend returned an empty response.")
+        }
+
+        return try decoder.decode(VoiceProfile.self, from: data)
     }
     
     /// Synthesize with system voice (quick)
@@ -255,14 +658,14 @@ class BackendService: ObservableObject {
         let (data, _) = try await URLSession.shared.data(for: request)
         
         struct Response: Codable {
-            let job_id: String
+            let jobId: String
             let status: String
-            let audio_url: String?
+            let audioUrl: String?
         }
         
-        let response = try JSONDecoder().decode(Response.self, from: data)
+        let response = try decoder.decode(Response.self, from: data)
         
-        guard let audioPath = response.audio_url else {
+        guard let audioPath = response.audioUrl else {
             throw BackendError.synthesissFailed("No audio URL returned")
         }
         
@@ -285,6 +688,43 @@ class BackendService: ObservableObject {
         
         let (_, _) = try await URLSession.shared.data(for: request)
     }
+    
+    /// Trigger model download
+    func downloadXTTSModel() async throws {
+        let url = baseURL.appendingPathComponent("models/download")
+        
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        
+        let (_, _) = try await URLSession.shared.data(for: request)
+    }
+    
+    /// Get detailed model status
+    func getModelStatus() async throws -> ModelStatusResponse {
+        let url = baseURL.appendingPathComponent("models/status")
+        let (data, _) = try await URLSession.shared.data(from: url)
+        return try decoder.decode(ModelStatusResponse.self, from: data)
+    }
+
+    func refreshModelStatus() {
+        Task {
+            do {
+                let status = try await getModelStatus()
+                await MainActor.run {
+                    self.modelStatus = status
+                }
+            } catch {
+                // Ignore to avoid spamming UI with transient errors.
+            }
+        }
+    }
+}
+
+struct ModelStatusResponse: Codable {
+    let name: String
+    let downloaded: Bool
+    let loaded: Bool
+    let path: String
 }
 
 
@@ -299,9 +739,9 @@ struct QueueStatusResponse: Codable {
 }
 
 struct EnqueueResponse: Codable {
-    let job_id: String
+    let jobId: String
     let position: Int
-    let estimated_seconds: Double?
+    let estimatedSeconds: Double?
 }
 
 
